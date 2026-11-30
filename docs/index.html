@@ -268,8 +268,8 @@ foreach ($ch-&gt;select("SELECT id, ts, tag FROM events ORDER BY id",
 <tr><td><code>port</code></td><td>int</td><td><code>9000</code></td><td>Native TCP port (or <code>9440</code> for TLS)</td></tr>
 <tr><td><code>database</code></td><td>string</td><td><code>default</code></td><td>Default database</td></tr>
 <tr><td><code>user</code></td><td>string</td><td><code>default</code></td><td>Username</td></tr>
-<tr><td><code>passwd</code></td><td>string</td><td>(empty)</td><td>Password</td></tr>
-<tr><td><code>endpoints</code></td><td>array</td><td>(none)</td><td>List of <code>[{host, port}, ...]</code> for round-robin failover. Tried in order on connect failure.</td></tr>
+<tr><td><code>passwd</code></td><td>string</td><td>(empty)</td><td>Password. <code>password</code> is accepted as an alias; <code>passwd</code> wins when both are set</td></tr>
+<tr><td><code>endpoints</code></td><td>array</td><td>(none)</td><td>List of <code>[{host, port}, ...]</code> for round-robin failover. Tried in order on connect failure. An entry without <code>port</code> uses <code>9000</code>, not the top-level <code>port</code>. When <code>host</code> is also set, <code>host</code>/<code>port</code> is tried first; without <code>host</code>, the top-level <code>port</code> is ignored.</td></tr>
 </tbody>
 </table>
 
@@ -277,7 +277,7 @@ foreach ($ch-&gt;select("SELECT id, ts, tag FROM events ORDER BY id",
 <table>
 <thead><tr><th>Key</th><th>Type</th><th>Default</th><th>Description</th></tr></thead>
 <tbody>
-<tr><td><code>compression</code></td><td>bool / string</td><td><code>false</code></td><td><code>false</code>/<code>"none"</code> = uncompressed; <code>true</code>/<code>"lz4"</code> = LZ4 (fast); <code>"zstd"</code> = ZSTD (denser)</td></tr>
+<tr><td><code>compression</code></td><td>bool / string / int</td><td><code>false</code></td><td><code>false</code>/<code>"none"</code>/<code>0</code> = uncompressed; <code>true</code>/<code>"lz4"</code>/<code>1</code> = LZ4 (fast); <code>"zstd"</code>/<code>2</code> = ZSTD (denser)</td></tr>
 <tr><td><code>max_compression_chunk_size</code></td><td>int</td><td><code>65535</code></td><td>Block size used by the compressor</td></tr>
 </tbody>
 </table>
