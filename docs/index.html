@@ -458,6 +458,7 @@ $ch-&gt;showCreateTable(string $table);
 $ch-&gt;getServerUptime();                // seconds
 $ch-&gt;truncateTable(string $table);
 $ch-&gt;dropPartition(string $table, string $partition);</code></pre>
+<p>The helpers take names in two forms. <code>isExists()</code>, <code>showTables()</code>, <code>databaseSize()</code>, <code>tablesSize()</code>, <code>tableSize()</code> and <code>partitions()</code> compare raw names as string values, so pass <code>my-table</code> as is. Backticks count as part of the name, so a quoted name finds nothing: you get an empty result or <code>false</code>, not an error. <code>tableSize()</code> and <code>partitions()</code> split <code>db.table</code> at its dot and throw on more than one. <code>showCreateTable()</code>, <code>truncateTable()</code> and <code>dropPartition()</code> take SQL identifiers instead: backtick-quote any name outside <code>[A-Za-z_][A-Za-z0-9_]*</code>, as in <code>truncateTable("`my-table`")</code>, or they throw.</p>
 
 <h2 id="json">JSON columns <a class="anchor" href="#json">#</a></h2>
 <p>The <code>JSON</code> column type round-trips through PHP.</p>
