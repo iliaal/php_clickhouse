@@ -296,6 +296,7 @@ foreach ($ch-&gt;select("SELECT id, ts, tag FROM events ORDER BY id",
 <tr><td><code>send_timeout_ms</code></td><td>int (ms)</td><td>(none)</td><td>Sub-second <code>send_timeout</code>; overrides the seconds key when set</td></tr>
 <tr><td><code>retry_count</code></td><td>int</td><td><code>1</code></td><td>Send retries on transient failure</td></tr>
 <tr><td><code>retry_timeout</code></td><td>int (sec)</td><td><code>5</code></td><td>Sleep between retries</td></tr>
+<tr><td><code>ping_before_query</code></td><td>bool</td><td><code>false</code></td><td>Ping the server before each query and each insert. If the ping fails, or no connection is open, reconnect through the endpoints for up to <code>retry_count</code> rounds, sleeping <code>retry_timeout</code> before each attempt. A client-side failure such as out-of-memory, or any failure with <code>retry_count</code> 0, throws instead. When off, a query on a connection the server has closed throws, and the next call reconnects</td></tr>
 <tr><td><code>tcp_nodelay</code></td><td>bool</td><td><code>true</code></td><td>TCP_NODELAY</td></tr>
 <tr><td><code>tcp_keepalive</code></td><td>bool</td><td><code>false</code></td><td>TCP keepalive</td></tr>
 <tr><td><code>tcp_keepalive_idle</code></td><td>int (sec)</td><td><code>60</code></td><td>Idle time before first keepalive probe</td></tr>
