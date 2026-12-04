@@ -507,7 +507,7 @@ jobs:
         with:
           persist-credentials: false
       - id: matrix
-        uses: php/php-windows-builder/extension-matrix@29352c0ef9e8ce65264ea9e287881a6f7758a953 # 1.9.0
+        uses: php/php-windows-builder/extension-matrix@227d3cb94e4fd9e9ab9459020df2394ee9a00eb4 # 1.10.0
         with:
           # Mirror the release-windows.yml matrix so the pre-tag gate builds
           # every toolset we ship: PHP 8.3 uses VS2019 (vs16), 8.4/8.5 use
@@ -528,7 +528,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Build extension
-        uses: php/php-windows-builder/extension@29352c0ef9e8ce65264ea9e287881a6f7758a953 # 1.9.0
+        uses: php/php-windows-builder/extension@227d3cb94e4fd9e9ab9459020df2394ee9a00eb4 # 1.10.0
         env:
           # 209 is 32-bit-only and needs no server (port-1 refusal proves the
           # bounds), so the x86 lane executes real 32-bit coverage while x64
