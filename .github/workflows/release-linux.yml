@@ -139,7 +139,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.platform.macos_target }}
     steps:
       # release -> the tag; dispatch-with-tag -> that tag; blank -> triggering branch.
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.release.tag_name || inputs.release_tag }}
           persist-credentials: false
@@ -147,7 +147,7 @@ jobs:
       # Checked out from the workflow's own commit so the gates below are the
       # current ones even when the released tag predates them.
       - name: Checkout verification tools
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           path: .release-tools
