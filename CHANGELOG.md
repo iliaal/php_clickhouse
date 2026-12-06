@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Materialized ClickHouse rows share column-name keys within each result
   block instead of allocating a copy for every row. This reduces PHP memory
   use for multi-row associative results.
+- Decimal32, Decimal64, Decimal128, Int128 and UInt128 result values use
+  cheaper digit conversion when the remaining absolute magnitude fits in
+  64 bits, preserving their returned strings and decimal scales.
 
 ### For contributors
 
