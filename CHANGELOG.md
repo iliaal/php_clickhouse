@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- Materialized ClickHouse rows share column-name keys within each result
+  block instead of allocating a copy for every row. This reduces PHP memory
+  use for multi-row associative results.
+
 ### For contributors
 
 - The String-buffer trim moved from the local clickhouse-c patch into

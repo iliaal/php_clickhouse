@@ -252,15 +252,13 @@ static void ch_row_set(zval *row, const char *name, size_t length, zval *cell)
 }
 
 static int ch_result_row(zval *out, const chc_block *block, size_t row,
-	zend_long flags, zval *positional, zend_string *query_id)
+	zend_long flags, zval *positional, zend_string *query_id, zend_string *const *keys)
 {
 	size_t columns = chc_block_n_columns(block);
 	array_init_size(out, (uint32_t)columns);
 	if (positional) array_init_size(positional, (uint32_t)columns);
 	for (size_t col = 0; col < columns; ++col) {
 		zval cell;
-		size_t length;
-		const char *name = chc_block_column_name(block, col, &length);
 		ZVAL_UNDEF(&cell);
 		if (ch_result_read(&cell, chc_block_column_type(block, col),
 			chc_block_column(block, col), row, flags & SC_FETCH_VALUE_FLAGS, query_id) != SUCCESS) {
@@ -273,7 +271,13 @@ static int ch_result_row(zval *out, const chc_block *block, size_t row,
 			ZVAL_COPY(&copy, &cell);
 			add_next_index_zval(positional, &copy);
 		}
-		ch_row_set(out, name, length, &cell);
+		if (keys) {
+			zend_symtable_update(Z_ARRVAL_P(out), keys[col], &cell);
+		} else {
+			size_t length;
+			const char *name = chc_block_column_name(block, col, &length);
+			ch_row_set(out, name, length, &cell);
+		}
 	}
 	return SUCCESS;
 }
@@ -343,27 +347,48 @@ static ch_block_action ch_collect_rows(clickhouse_object *obj, chc_block **owned
 		zend_hash_destroy(&names);
 		if (result->positional_active) array_init(result->positional);
 	}
+	zend_string **keys = NULL;
+	size_t key_count = 0;
+	ch_block_action action = CH_BLOCK_FAIL;
+	/* Materialized rows can share the same Zend keys even after the block
+	 * that supplied the names is freed. Single rows do not benefit. */
+	if (rows > 1 && columns && !(result->flags & (SC_FETCH_KEY_PAIR | SC_FETCH_COLUMN))) {
+		if (ch_zend_oom()) return CH_BLOCK_FAIL;
+		keys = safe_emalloc(columns, sizeof(*keys), 0);
+		while (key_count < columns) {
+			if (ch_zend_oom()) goto done;
+			size_t length;
+			const char *name = chc_block_column_name(block, key_count, &length);
+			keys[key_count++] = zend_string_init(name, length, 0);
+		}
+	}
 	for (size_t row = 0; row < rows; ++row) {
 		zval value, positional;
 		/* Rows convert without returning to the VM, which raises a deferred
 		 * memory_limit error; stop before the process reaches the hard limit. */
-		if (ch_zend_oom()) return CH_BLOCK_FAIL;
+		if (ch_zend_oom()) goto done;
 		ZVAL_UNDEF(&value);
 		ZVAL_UNDEF(&positional);
 		if (result->flags & SC_FETCH_KEY_PAIR) {
-			if (ch_result_pair(result->out, block, row, result->flags, result->query_id) == FAILURE) return CH_BLOCK_FAIL;
+			if (ch_result_pair(result->out, block, row, result->flags, result->query_id) == FAILURE) goto done;
 			continue;
 		}
 		if (result->flags & SC_FETCH_COLUMN) {
 			if (columns && ch_result_read(&value, chc_block_column_type(block, 0),
-				chc_block_column(block, 0), row, result->flags, result->query_id) != SUCCESS) return CH_BLOCK_FAIL;
+				chc_block_column(block, 0), row, result->flags, result->query_id) != SUCCESS) goto done;
 			if (!columns) ZVAL_NULL(&value);
 		} else if (ch_result_row(&value, block, row, result->flags,
-			result->positional_active ? &positional : NULL, result->query_id) == FAILURE) return CH_BLOCK_FAIL;
+			result->positional_active ? &positional : NULL, result->query_id, keys) == FAILURE) goto done;
 		if (result->positional_active && !(result->flags & SC_FETCH_COLUMN)) add_next_index_zval(result->positional, &positional);
 		add_next_index_zval(result->out, &value);
 	}
-	return CH_BLOCK_CONTINUE;
+	action = CH_BLOCK_CONTINUE;
+done:
+	if (keys) {
+		for (size_t i = 0; i < key_count; ++i) zend_string_release(keys[i]);
+		efree(keys);
+	}
+	return action;
 }
 
 static int ch_select_guarded(zval *out, clickhouse_object *obj, zend_string *sql,
@@ -688,7 +713,7 @@ static ch_block_action ch_callback_rows(clickhouse_object *obj, chc_block **owne
 		bool stop;
 		ZVAL_UNDEF(&argument);
 		ZVAL_UNDEF(&retval);
-		if (ch_result_row(&argument, block, row, result->flags, NULL, result->query_id) == FAILURE) return CH_BLOCK_FAIL;
+		if (ch_result_row(&argument, block, row, result->flags, NULL, result->query_id, NULL) == FAILURE) return CH_BLOCK_FAIL;
 		status = call_user_function(NULL, NULL, &result->callback, &retval, 1, &argument);
 		stop = Z_TYPE(retval) == IS_FALSE;
 		zval_ptr_dtor(&argument);
@@ -765,7 +790,7 @@ CH_PLAIN_METHOD(ClickHouseRowIterator, current)
 	if (zend_parse_parameters_none() == FAILURE) return;
 	iter = Z_CLICKHOUSE_ITER_P(getThis());
 	if (iter->block_idx >= iter->block_count || iter->row_idx >= chc_block_n_rows(iter->blocks[iter->block_idx])) RETURN_NULL();
-	ch_result_row(return_value, iter->blocks[iter->block_idx], iter->row_idx, iter->fetch_mode, NULL, NULL);
+	ch_result_row(return_value, iter->blocks[iter->block_idx], iter->row_idx, iter->fetch_mode, NULL, NULL, NULL);
 }
 
 PHP_METHOD(ClickHouseRowIterator, key)
