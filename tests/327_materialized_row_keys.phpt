@@ -7,7 +7,6 @@ memory_limit=128M
 --SKIPIF--
 <?php
 if (!function_exists("proc_open")) die("skip proc_open unavailable");
-if (getenv("USE_ZEND_ALLOC") === "0") die("skip Zend allocator disabled");
 ?>
 --FILE--
 <?php
@@ -50,11 +49,16 @@ foreach ([false, true] as $statement) {
         continue;
     }
     echo $statement ? "statement: " : "select: ";
-    echo $short[1][0] && $long[1][0] ? "data ok, " : "bad data, ";
-    // Different name lengths should only cost a few extra strings per block.
-    echo abs($long[1][1] - $short[1][1]) < 65536 ? "keys shared\n" : "keys copied\n";
+    if (!$short[1][0] || !$long[1][0]) {
+        echo "bad data\n";
+    // The sanitizer run disables Zend's allocator; still check row contents.
+    } elseif (getenv("USE_ZEND_ALLOC") !== "0" && abs($long[1][1] - $short[1][1]) >= 65536) {
+        echo "column keys copied\n";
+    } else {
+        echo "ok\n";
+    }
 }
 ?>
 --EXPECT--
-select: data ok, keys shared
-statement: data ok, keys shared
+select: ok
+statement: ok
