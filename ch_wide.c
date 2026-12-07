@@ -47,9 +47,13 @@ size_t ch_u128_format(ch_uint128 value, char out[40])
 	size_t length = 0;
 
 	assert(out != NULL);
-	do {
+	while (value.hi != 0) {
 		digits[length++] = (char)('0' + ch_u128_div10(&value));
-	} while (value.lo != 0 || value.hi != 0);
+	}
+	do {
+		digits[length++] = (char)('0' + value.lo % 10);
+		value.lo /= 10;
+	} while (value.lo != 0);
 	for (size_t i = 0; i < length; ++i) {
 		out[i] = digits[length - i - 1];
 	}
