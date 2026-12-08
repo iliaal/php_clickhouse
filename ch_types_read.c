@@ -167,7 +167,13 @@ static int ch_read_json(zval *out, const chc_column *column, size_t row, zend_lo
 	return SUCCESS;
 }
 
-static int ch_read_epoch(zval *out, int64_t epoch, bool with_time)
+static void ch_format_two_digits(char *out, unsigned value)
+{
+	out[0] = (char)('0' + value / 10);
+	out[1] = (char)('0' + value % 10);
+}
+
+static int ch_format_epoch(char *buffer, size_t capacity, int64_t epoch, bool with_time)
 {
 	int64_t days = epoch / 86400;
 	int64_t seconds = epoch % 86400;
@@ -182,17 +188,31 @@ static int ch_read_epoch(zval *out, int64_t epoch, bool with_time)
 	unsigned day = doy - (153 * mp + 2) / 5 + 1;
 	unsigned month = mp < 10 ? mp + 3 : mp - 9;
 	year += month <= 2;
-	char buffer[64];
-	int length;
-	if (with_time) {
-		length = snprintf(buffer, sizeof(buffer), "%04" PRId64 "-%02u-%02u %02u:%02u:%02u",
-			year, month, day, (unsigned)(seconds / 3600), (unsigned)((seconds / 60) % 60), (unsigned)(seconds % 60));
-	} else {
-		length = snprintf(buffer, sizeof(buffer), "%04" PRId64 "-%02u-%02u", year, month, day);
+	unsigned hour = (unsigned)(seconds / 3600);
+	unsigned minute = (unsigned)((seconds / 60) % 60);
+	unsigned second = (unsigned)(seconds % 60);
+	/* Preserve printf's variable-width signed year outside the common range.
+	 * Callers use explicit lengths; the fixed-width path needs no terminator. */
+	if (year >= 0 && year <= 9999 && capacity >= (with_time ? 19u : 10u)) {
+		ch_format_two_digits(buffer, (unsigned)year / 100);
+		ch_format_two_digits(buffer + 2, (unsigned)year % 100);
+		buffer[4] = '-';
+		ch_format_two_digits(buffer + 5, month);
+		buffer[7] = '-';
+		ch_format_two_digits(buffer + 8, day);
+		if (!with_time) return 10;
+		buffer[10] = ' ';
+		ch_format_two_digits(buffer + 11, hour);
+		buffer[13] = ':';
+		ch_format_two_digits(buffer + 14, minute);
+		buffer[16] = ':';
+		ch_format_two_digits(buffer + 17, second);
+		return 19;
 	}
-	if (length < 0 || (size_t)length >= sizeof(buffer)) return ch_read_error("date formatting failed");
-	ZVAL_STRINGL(out, buffer, (size_t)length);
-	return SUCCESS;
+	return with_time
+		? snprintf(buffer, capacity, "%04" PRId64 "-%02u-%02u %02u:%02u:%02u",
+			year, month, day, hour, minute, second)
+		: snprintf(buffer, capacity, "%04" PRId64 "-%02u-%02u", year, month, day);
 }
 
 static int ch_read_temporal(zval *out, const chc_type *type, const unsigned char *bytes, zend_long flags)
@@ -210,23 +230,24 @@ static int ch_read_temporal(zval *out, const chc_type *type, const unsigned char
 		ch_read_signed(out, raw);
 		return SUCCESS;
 	}
+	char buffer[80];
 	if (kind == CHC_DATE || kind == CHC_DATE32 || kind == CHC_DATETIME) {
-		return ch_read_epoch(out, raw, kind == CHC_DATETIME);
+		int written = ch_format_epoch(buffer, sizeof(buffer), raw, kind == CHC_DATETIME);
+		if (written < 0 || (size_t)written >= sizeof(buffer)) return ch_read_error("date formatting failed");
+		ZVAL_STRINGL(out, buffer, (size_t)written);
+		return SUCCESS;
 	}
 	static const int64_t powers[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
 	int64_t scale = powers[precision];
 	uint64_t fraction;
-	char buffer[80];
 	size_t length;
 	if (kind == CHC_DATETIME64) {
 		int64_t whole = raw / scale;
 		int64_t rem = raw % scale;
 		if (rem < 0) { rem += scale; --whole; }
-		if (ch_read_epoch(out, whole, true) == FAILURE) return FAILURE;
-		length = Z_STRLEN_P(out);
-		memcpy(buffer, Z_STRVAL_P(out), length);
-		zval_ptr_dtor(out);
-		ZVAL_UNDEF(out);
+		int written = ch_format_epoch(buffer, sizeof(buffer), whole, true);
+		if (written < 0 || (size_t)written >= sizeof(buffer)) return ch_read_error("date formatting failed");
+		length = (size_t)written;
 		fraction = (uint64_t)rem;
 	} else {
 		uint64_t magnitude = raw < 0 ? UINT64_C(0) - (uint64_t)raw : (uint64_t)raw;
