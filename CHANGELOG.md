@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Date, Date32, DateTime and DateTime64 string output formats years 0–9999
+  directly, and DateTime64 builds the date and fraction without a temporary
+  PHP string. This applies to `DATE_AS_STRINGS` and streaming text output;
+  returned values and formatting are unchanged.
 - Materialized ClickHouse rows share column-name keys within each result
   block instead of allocating a copy for every row. This reduces PHP memory
   use for multi-row associative results.
