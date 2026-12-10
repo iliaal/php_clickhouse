@@ -855,16 +855,22 @@ static const chc_type *ch_stream_unsupported(const chc_type *type)
 
 static void ch_tsv_escape(smart_str *buffer, const char *data, size_t length)
 {
+	size_t start = 0;
 	for (size_t i = 0; i < length; ++i) {
+		const char *escape;
 		switch (data[i]) {
-			case '\\': smart_str_appendl(buffer, "\\\\", 2); break;
-			case '\t': smart_str_appendl(buffer, "\\t", 2); break;
-			case '\n': smart_str_appendl(buffer, "\\n", 2); break;
-			case '\r': smart_str_appendl(buffer, "\\r", 2); break;
-			case '\0': smart_str_appendl(buffer, "\\0", 2); break;
-			default: smart_str_appendc(buffer, data[i]);
+			case '\\': escape = "\\\\"; break;
+			case '\t': escape = "\\t"; break;
+			case '\n': escape = "\\n"; break;
+			case '\r': escape = "\\r"; break;
+			case '\0': escape = "\\0"; break;
+			default: continue;
 		}
+		if (i != start) smart_str_appendl(buffer, data + start, i - start);
+		smart_str_appendl(buffer, escape, 2);
+		start = i + 1;
 	}
+	if (length != start) smart_str_appendl(buffer, data + start, length - start);
 }
 
 static void ch_csv_escape(smart_str *buffer, const char *data, size_t length)

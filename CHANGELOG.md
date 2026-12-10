@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `selectToStream()` copies unescaped text runs in one append for TSV cells
+  and column names. Exporting 65,536 rows with URL and message columns took
+  26.56 ms instead of 30.57 ms on Linux x86-64 (ClickHouse 26.6.2.81,
+  PHP 8.4.28); output bytes are unchanged.
 - Date, Date32, DateTime and DateTime64 string output formats years 0–9999
   directly, and DateTime64 builds the date and fraction without a temporary
   PHP string. This applies to `DATE_AS_STRINGS` and streaming text output;
