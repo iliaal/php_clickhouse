@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Numeric connection options, such as `receive_timeout` and `port`, throw for
+  a fractional float or numeric string instead of truncating it, so
+  `receive_timeout => 0.5` no longer turns the receive timeout off.
+
 ### Performance
 
 - Date, Date32, DateTime and DateTime64 string output formats years 0–9999
