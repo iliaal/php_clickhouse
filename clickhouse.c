@@ -425,19 +425,53 @@ static bool ch_unset_tls_path(const char *key, zval *value)
 	}
 }
 
+/* Reads a numeric option. A float or numeric string must hold a whole number:
+ * truncating 0.5 to 0 would turn a half-second receive_timeout into no limit.
+ * Floats also carry UINT32 bounds that exceed zend_long on 32-bit PHP. */
+static int ch_config_number(zval *value, const char *key, uint64_t minimum,
+	uint64_t maximum, const char *range, uint64_t *out)
+{
+	zend_long integer = 0;
+	double number = 0.0;
+	int type = Z_TYPE_P(value);
+	if (type == IS_DOUBLE) {
+		number = Z_DVAL_P(value);
+	} else if (type != IS_STRING
+		|| !(type = is_numeric_string(Z_STRVAL_P(value), Z_STRLEN_P(value), &integer, &number, true))) {
+		integer = zval_get_long(value);
+		if (EG(exception)) return FAILURE;
+		type = IS_LONG;
+	}
+	if (type == IS_DOUBLE) {
+		if (isfinite(number) && number != trunc(number)) {
+			zend_throw_exception_ex(clickhouse_exception_ce, 0, "%s must be a whole number", key);
+			return FAILURE;
+		}
+		if (!(number >= (double)minimum && number < (double)maximum + 1.0)) {
+			goto out_of_range;
+		}
+		*out = (uint64_t)number;
+		return SUCCESS;
+	}
+	if ((uint64_t)integer < minimum || (uint64_t)integer > maximum) {
+		goto out_of_range;
+	}
+	*out = (uint64_t)integer;
+	return SUCCESS;
+out_of_range:
+	zend_throw_exception_ex(clickhouse_exception_ce, 0, "%s out of %s%srange", key,
+		range ? range : "", range ? " " : "");
+	return FAILURE;
+}
+
 static int ch_config_long(HashTable *config, const char *key, zend_long maximum,
 	zend_long *out)
 {
 	zval *value = ch_config_value(config, key);
-	zend_long result;
+	uint64_t result;
 	if (!value) return SUCCESS;
-	result = zval_get_long(value);
-	if (EG(exception)) return FAILURE;
-	if (result < 0 || result > maximum) {
-		zend_throw_exception_ex(clickhouse_exception_ce, 0, "%s out of range", key);
-		return FAILURE;
-	}
-	*out = result;
+	if (ch_config_number(value, key, 0, (uint64_t)maximum, NULL, &result) == FAILURE) return FAILURE;
+	*out = (zend_long)result;
 	return SUCCESS;
 }
 
@@ -445,25 +479,10 @@ static int ch_config_timeout_ms(HashTable *config, const char *key,
 	uint32_t maximum, uint32_t *out)
 {
 	zval *value = ch_config_value(config, key);
-	uint32_t result;
+	uint64_t result;
 	if (!value) return SUCCESS;
-	if (Z_TYPE_P(value) == IS_DOUBLE) {
-		double number = Z_DVAL_P(value);
-		if (!isfinite(number) || number < 0.0 || number != trunc(number) || number > (double)maximum) {
-			zend_throw_exception_ex(clickhouse_exception_ce, 0, "%s out of range", key);
-			return FAILURE;
-		}
-		result = (uint32_t)number;
-	} else {
-		zend_long number = zval_get_long(value);
-		if (EG(exception)) return FAILURE;
-		if (number < 0 || (uint64_t)number > maximum) {
-			zend_throw_exception_ex(clickhouse_exception_ce, 0, "%s out of range", key);
-			return FAILURE;
-		}
-		result = (uint32_t)number;
-	}
-	*out = result;
+	if (ch_config_number(value, key, 0, maximum, NULL, &result) == FAILURE) return FAILURE;
+	*out = (uint32_t)result;
 	return SUCCESS;
 }
 
@@ -725,11 +744,9 @@ static int ch_config_endpoints(HashTable *config, HashTable *strings,
 		else ZVAL_UNDEF(&port);
 		status = ch_config_string(strings, &host, &endpoint->host, "host must not contain NUL bytes");
 		if (status == SUCCESS && !Z_ISUNDEF(port)) {
-			port_number = zval_get_long(&port);
-			if (EG(exception)) status = FAILURE;
-			else if (port_number < 1 || port_number > 65535) {
-				status = ch_config_error("Endpoint port out of 1..65535 range");
-			}
+			uint64_t number = 0;
+			status = ch_config_number(&port, "Endpoint port", 1, 65535, "1..65535", &number);
+			port_number = (zend_long)number;
 		}
 		zval_ptr_dtor(&host);
 		if (!Z_ISUNDEF(port)) zval_ptr_dtor(&port);
@@ -782,9 +799,9 @@ static int ch_config_options(HashTable *config, HashTable *strings,
 	port = ch_property_long(object, "port");
 	value = ch_config_value(config, "port");
 	if (value) {
-		port = zval_get_long(value);
-		if (EG(exception)) return FAILURE;
-		if (port < 1 || port > 65535) return ch_config_error("port out of 1..65535 range");
+		uint64_t number = 0;
+		if (ch_config_number(value, "port", 1, 65535, "1..65535", &number) == FAILURE) return FAILURE;
+		port = (zend_long)number;
 		sc_zend_update_property_long(clickhouse_ce, object, "port", sizeof("port") - 1, port);
 	}
 	number = ch_property_long(object, "compression");
