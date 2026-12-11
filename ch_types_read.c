@@ -312,18 +312,39 @@ static int ch_read_decimal(zval *out, const chc_type *type, const unsigned char 
 	return SUCCESS;
 }
 
-static void ch_read_uuid(zval *out, const unsigned char *bytes, zend_long flags)
+static zend_always_inline void ch_uuid_hex_reverse(char *out, const unsigned char *bytes, size_t count)
 {
 	static const char hex[] = "0123456789abcdef";
-	char buffer[36];
-	size_t length = 0;
-	for (size_t i = 0; i < 16; ++i) {
-		if ((flags & SC_FETCH_UUID_WITH_DASHES) && (i == 4 || i == 6 || i == 8 || i == 10)) buffer[length++] = '-';
-		size_t offset = i < 8 ? 7 - i : 23 - i;
-		buffer[length++] = hex[bytes[offset] >> 4];
-		buffer[length++] = hex[bytes[offset] & 15];
+	for (size_t i = 0; i < count; ++i) {
+		unsigned char byte = bytes[count - 1 - i];
+		out[2 * i] = hex[byte >> 4];
+		out[2 * i + 1] = hex[byte & 15];
 	}
-	ZVAL_STRINGL(out, buffer, length);
+}
+
+static void ch_read_uuid(zval *out, const unsigned char *bytes, zend_long flags)
+{
+	bool dashed = (flags & SC_FETCH_UUID_WITH_DASHES) != 0;
+	zend_string *value = zend_string_alloc(dashed ? 36 : 32, 0);
+	char *text = ZSTR_VAL(value);
+
+	/* Wire UUIDs store their two 64-bit halves in little-endian order. */
+	if (dashed) {
+		ch_uuid_hex_reverse(text, bytes + 4, 4);
+		text[8] = '-';
+		ch_uuid_hex_reverse(text + 9, bytes + 2, 2);
+		text[13] = '-';
+		ch_uuid_hex_reverse(text + 14, bytes, 2);
+		text[18] = '-';
+		ch_uuid_hex_reverse(text + 19, bytes + 14, 2);
+		text[23] = '-';
+		ch_uuid_hex_reverse(text + 24, bytes + 8, 6);
+	} else {
+		ch_uuid_hex_reverse(text, bytes, 8);
+		ch_uuid_hex_reverse(text + 16, bytes + 8, 8);
+	}
+	text[ZSTR_LEN(value)] = '\0';
+	ZVAL_STR(out, value);
 }
 
 static int ch_read_ip(zval *out, const unsigned char *bytes, bool ipv6)
