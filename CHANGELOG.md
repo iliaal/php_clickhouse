@@ -26,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Decimal32, Decimal64, Decimal128, Int128 and UInt128 result values use
   cheaper digit conversion when the remaining absolute magnitude fits in
   64 bits, preserving their returned strings and decimal scales.
+- UUID result conversion writes compact or dashed text directly into the
+  PHP string, including nested UUIDs and compact UUIDs in TSV/CSV exports.
+  Selecting 65,536 event rows with two UUID columns and a status took
+  11.35 → 9.95 ms in compact mode and 11.62 → 9.91 ms with
+  `UUID_WITH_DASHES` on Linux x86-64 (AMD EPYC 9V74, PHP 8.4.28,
+  ClickHouse 26.6.2.81). Returned bytes are unchanged.
 
 ### For contributors
 
