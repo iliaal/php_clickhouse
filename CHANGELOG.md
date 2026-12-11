@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PHP string. This applies to `DATE_AS_STRINGS` and streaming text output;
   returned values and formatting are unchanged. Selecting 65,536 rows with
   four temporal columns as strings took 18.61 ms instead of 34.28 ms.
+- Text output for DateTime64 and Time64 at precisions 1–9 writes fractional
+  digits directly, preserving exact padding. Selecting 65,536 event rows
+  with two fractional timestamp columns as strings took 18.71 ms instead
+  of 20.86 ms; TSV export took 26.63 ms instead of 29.38 ms (Linux x86-64
+  AMD EPYC 9V74, PHP 8.4.28, ClickHouse 26.6.2.81).
 - Materialized ClickHouse rows share column-name keys within each result
   block instead of allocating a copy for every row. This reduces PHP memory
   use for multi-row associative results.

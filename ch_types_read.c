@@ -259,9 +259,16 @@ static int ch_read_temporal(zval *out, const chc_type *type, const unsigned char
 		length = (size_t)written;
 	}
 	if (precision) {
-		int written = snprintf(buffer + length, sizeof(buffer) - length, ".%0*" PRIu64, precision, fraction);
-		if (written < 0 || (size_t)written >= sizeof(buffer) - length) return ch_read_error("time formatting failed");
-		length += (size_t)written;
+		size_t digits = (size_t)precision;
+		if (digits + 1 >= sizeof(buffer) - length) return ch_read_error("time formatting failed");
+		buffer[length++] = '.';
+		/* The remainder is less than 10^precision, with precision at most nine. */
+		uint32_t value = (uint32_t)fraction;
+		for (size_t i = digits; i > 0; --i) {
+			buffer[length + i - 1] = (char)('0' + value % 10);
+			value /= 10;
+		}
+		length += digits;
 	}
 	ZVAL_STRINGL(out, buffer, length);
 	return SUCCESS;
