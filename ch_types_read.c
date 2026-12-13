@@ -347,17 +347,28 @@ static void ch_read_uuid(zval *out, const unsigned char *bytes, zend_long flags)
 	ZVAL_STR(out, value);
 }
 
-static int ch_read_ip(zval *out, const unsigned char *bytes, bool ipv6)
+/* Same text as inet_ntop(AF_INET): four decimal octets with no leading
+ * zeros. The wire value is a little-endian UInt32, so the first octet is
+ * the last byte. */
+static void ch_read_ipv4(zval *out, const unsigned char *bytes)
 {
-	unsigned char address[16];
-	if (ipv6) {
-		memcpy(address, bytes, 16);
-	} else {
-		for (size_t i = 0; i < 4; ++i) address[i] = bytes[3 - i];
+	char buffer[15];
+	size_t length = 0;
+	for (size_t i = 4; i-- > 0;) {
+		unsigned octet = bytes[i];
+		if (octet >= 100) buffer[length++] = (char)('0' + octet / 100);
+		if (octet >= 10) buffer[length++] = (char)('0' + octet / 10 % 10);
+		buffer[length++] = (char)('0' + octet % 10);
+		if (i) buffer[length++] = '.';
 	}
+	ZVAL_STRINGL(out, buffer, length);
+}
+
+static int ch_read_ipv6(zval *out, const unsigned char *bytes)
+{
 	char buffer[INET6_ADDRSTRLEN];
-	if (!inet_ntop(ipv6 ? AF_INET6 : AF_INET, address, buffer, sizeof(buffer))) {
-		return ch_read_error(ipv6 ? "Invalid IPv6 data" : "Invalid IPv4 data");
+	if (!inet_ntop(AF_INET6, bytes, buffer, sizeof(buffer))) {
+		return ch_read_error("Invalid IPv6 data");
 	}
 	ZVAL_STRING(out, buffer);
 	return SUCCESS;
@@ -411,8 +422,11 @@ static int ch_read_scalar(zval *out, const chc_type *type, const chc_column *col
 	case CHC_UUID:
 		ch_read_uuid(out, bytes, flags);
 		break;
-	case CHC_IPV4: case CHC_IPV6:
-		return ch_read_ip(out, bytes, chc_type_kind(type) == CHC_IPV6);
+	case CHC_IPV4:
+		ch_read_ipv4(out, bytes);
+		break;
+	case CHC_IPV6:
+		return ch_read_ipv6(out, bytes);
 	case CHC_ENUM8: case CHC_ENUM16: {
 		int64_t value = ch_read_i64(bytes, width);
 		size_t count = chc_type_enum_count(type);

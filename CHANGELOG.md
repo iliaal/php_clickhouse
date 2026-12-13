@@ -41,6 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   11.35 → 9.95 ms in compact mode and 11.62 → 9.91 ms with
   `UUID_WITH_DASHES` on Linux x86-64 (AMD EPYC 9V74, PHP 8.4.28,
   ClickHouse 26.6.2.81). Returned bytes are unchanged.
+- IPv4 results are formatted directly instead of through `inet_ntop()`; text
+  is unchanged. 65,536 rows with two IPv4 columns: `select()` 27.48 → 13.21 ms,
+  TSV export 33.63 → 18.15 ms (median of five 300-query medians, Linux x86-64
+  Intel Xeon @ 2.10GHz, PHP 8.3.6, ClickHouse 24.8.4.13).
 
 ### For contributors
 
