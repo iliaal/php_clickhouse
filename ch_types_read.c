@@ -364,14 +364,53 @@ static void ch_read_ipv4(zval *out, const unsigned char *bytes)
 	ZVAL_STRINGL(out, buffer, length);
 }
 
-static int ch_read_ipv6(zval *out, const unsigned char *bytes)
+/* Same text as glibc inet_ntop(AF_INET6): lowercase groups without leading
+ * zeros, the first longest run of two or more zero groups shown as "::", and
+ * the last 32 bits dotted for ::ffff:a.b.c.d and for six zero groups followed
+ * by a nonzero group (::a.b.c.d). */
+static void ch_read_ipv6(zval *out, const unsigned char *bytes)
 {
-	char buffer[INET6_ADDRSTRLEN];
-	if (!inet_ntop(AF_INET6, bytes, buffer, sizeof(buffer))) {
-		return ch_read_error("Invalid IPv6 data");
+	static const char hex[] = "0123456789abcdef";
+	unsigned words[8];
+	int best_base = -1, best_len = 0, run_base = -1, run_len = 0;
+	for (int i = 0; i < 8; ++i) {
+		words[i] = (unsigned)bytes[2 * i] << 8 | bytes[2 * i + 1];
+		if (words[i] == 0) {
+			if (run_base < 0) run_base = i;
+			if (++run_len > best_len) { best_base = run_base; best_len = run_len; }
+		} else {
+			run_base = -1;
+			run_len = 0;
+		}
 	}
-	ZVAL_STRING(out, buffer);
-	return SUCCESS;
+	if (best_len < 2) best_base = -1;
+	char buffer[39]; /* eight four-digit groups and seven colons */
+	size_t length = 0;
+	for (int i = 0; i < 8; ++i) {
+		if (best_base >= 0 && i >= best_base && i < best_base + best_len) {
+			if (i == best_base) buffer[length++] = ':';
+			continue;
+		}
+		if (i) buffer[length++] = ':';
+		if (i == 6 && best_base == 0 && (best_len == 6 || (best_len == 5 && words[5] == 0xffff))) {
+			for (int j = 12; j < 16; ++j) {
+				unsigned octet = bytes[j];
+				if (octet >= 100) buffer[length++] = (char)('0' + octet / 100);
+				if (octet >= 10) buffer[length++] = (char)('0' + octet / 10 % 10);
+				buffer[length++] = (char)('0' + octet % 10);
+				if (j < 15) buffer[length++] = '.';
+			}
+			ZVAL_STRINGL(out, buffer, length);
+			return;
+		}
+		unsigned word = words[i];
+		if (word >= 0x1000) buffer[length++] = hex[word >> 12];
+		if (word >= 0x100) buffer[length++] = hex[(word >> 8) & 15];
+		if (word >= 0x10) buffer[length++] = hex[(word >> 4) & 15];
+		buffer[length++] = hex[word & 15];
+	}
+	if (best_base >= 0 && best_base + best_len == 8) buffer[length++] = ':';
+	ZVAL_STRINGL(out, buffer, length);
 }
 
 static int ch_read_scalar(zval *out, const chc_type *type, const chc_column *column,
@@ -426,7 +465,8 @@ static int ch_read_scalar(zval *out, const chc_type *type, const chc_column *col
 		ch_read_ipv4(out, bytes);
 		break;
 	case CHC_IPV6:
-		return ch_read_ipv6(out, bytes);
+		ch_read_ipv6(out, bytes);
+		break;
 	case CHC_ENUM8: case CHC_ENUM16: {
 		int64_t value = ch_read_i64(bytes, width);
 		size_t count = chc_type_enum_count(type);
