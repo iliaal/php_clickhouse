@@ -45,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is unchanged. 65,536 rows with two IPv4 columns: `select()` 27.48 → 13.21 ms,
   TSV export 33.63 → 18.15 ms (median of five 300-query medians, Linux x86-64
   Intel Xeon @ 2.10GHz, PHP 8.3.6, ClickHouse 24.8.4.13).
+- IPv6 results are formatted directly in glibc `inet_ntop()` text. 65,536 rows,
+  two IPv6 columns: `select()` 83.95 → 61.51 ms, TSV export 91.74 → 67.96 ms
+  (median of seven 31-query medians, wire mock, Linux x86-64 Xeon @ 2.30GHz).
 
 ### For contributors
 
