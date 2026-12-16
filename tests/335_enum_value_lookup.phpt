@@ -14,7 +14,7 @@ function enum_select(string $type, array $values, string $pack): void
 {
     $response = bin2hex(wire_select_response([["e", $type, pack($pack, ...$values)]], count($values)));
     $r = wire_run(wire_default_hello_hex(), $response, wire_select_op());
-    echo strlen($type) > 60 ? "Enum16 x1000" : $type, " [", implode(",", $values), "]: ";
+    echo strlen($type) > 60 ? "Enum16 x500" : $type, " [", implode(",", $values), "]: ";
     echo $r[0] === "ok" ? implode(",", array_column($r[1], "e")) : "$r[0]: $r[1]";
     echo isset($r[2]) ? " $r[2]" : "", "\n";
 }
@@ -32,15 +32,17 @@ enum_select("Enum8('c' = 3, 'b' = 2, 'a' = 1)", [4], "c*");
 /* Repeated values keep the first declared name. */
 enum_select("Enum8('x' = 1, 'y' = 1, 'z' = 2)", [1, 2], "c*");
 enum_select("Enum8('z' = 2, 'x' = 1, 'y' = 1)", [1, 2], "c*");
-/* One item, and a 1,000-item Enum16 at both ends and the middle. */
+/* One item, and a 500-item Enum16 at both ends and the middle. The mock
+ * gets the type on its command line, and 500 items keep that line under
+ * Windows' 32,767-character limit. */
 enum_select("Enum16('only' = -32768)", [-32768], "v*");
 $items = [];
-for ($i = 0; $i < 1000; $i++) $items[] = "'v$i' = " . ($i * 3 - 1500);
+for ($i = 0; $i < 500; $i++) $items[] = "'v$i' = " . ($i * 3 - 750);
 $long = "Enum16(" . implode(", ", $items) . ")";
-enum_select($long, [-1500, 0, 1497], "v*");
-enum_select($long, [-1501], "v*");
+enum_select($long, [-750, 0, 747], "v*");
+enum_select($long, [-751], "v*");
 enum_select($long, [1], "v*");
-enum_select($long, [1498], "v*");
+enum_select($long, [748], "v*");
 
 /* Integer values bound for an Enum column must be declared. */
 foreach ([
@@ -72,10 +74,10 @@ Enum8('c' = 3, 'b' = 2, 'a' = 1) [4]: exception: Invalid Enum value
 Enum8('x' = 1, 'y' = 1, 'z' = 2) [1,2]: x,z
 Enum8('z' = 2, 'x' = 1, 'y' = 1) [1,2]: x,z
 Enum16('only' = -32768) [-32768]: only
-Enum16 x1000 [-1500,0,1497]: v0,v500,v999
-Enum16 x1000 [-1501]: exception: Invalid Enum value
-Enum16 x1000 [1]: exception: Invalid Enum value
-Enum16 x1000 [1498]: exception: Invalid Enum value
+Enum16 x500 [-750,0,747]: v0,v250,v499
+Enum16 x500 [-751]: exception: Invalid Enum value
+Enum16 x500 [1]: exception: Invalid Enum value
+Enum16 x500 [748]: exception: Invalid Enum value
 write Enum8('a' = 1, 'b' = 2, 'c' = 3) [1,3]: ok
 write Enum8('a' = 1, 'b' = 2, 'c' = 3) [0]: exception: Enum integer value 0 is not declared in Enum8('a' = 1, 'b' = 2, 'c' = 3)
 write Enum8('a' = 1, 'b' = 2, 'c' = 3) [4]: exception: Enum integer value 4 is not declared in Enum8('a' = 1, 'b' = 2, 'c' = 3)
