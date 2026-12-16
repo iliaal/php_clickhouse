@@ -188,6 +188,7 @@ size_t           chc_type_enum_count        (const chc_type *t);
 void             chc_type_enum_at           (const chc_type *t, size_t i,
                                              const char **name, size_t *name_len,
                                              int64_t *value);
+size_t           chc_type_enum_find         (const chc_type *t, int64_t value);
 
 const char      *chc_type_tuple_field_name  (const chc_type *t, size_t i,
                                              size_t *out_len);

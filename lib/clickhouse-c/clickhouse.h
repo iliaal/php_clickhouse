@@ -252,6 +252,10 @@ size_t       chc_type_enum_count(const chc_type *t);
 void         chc_type_enum_at(const chc_type *t, size_t i,
                               const char **name, size_t *name_len,
                               int64_t *value);
+/* Index of the first item whose value equals `value`, or SIZE_MAX if none
+ * (or `t` is not an enum). Binary search when the values are strictly
+ * ascending, as ClickHouse declares them; a linear scan otherwise. */
+size_t       chc_type_enum_find(const chc_type *t, int64_t value);
 
 /* Return a Tuple or Nested field name, or NULL for unnamed fields,
  * invalid indexes, or other types */
@@ -1164,6 +1168,7 @@ struct chc_type {
         struct {
             size_t n;
             struct { char *name; uint32_t name_len; int16_t value; } *items;
+            bool ascending;   /* values strictly ascending in item order */
         } enum_;
     };
 };
@@ -1236,6 +1241,21 @@ void             chc_type_enum_at(const chc_type *t, size_t i,
     if (name) *name = t->enum_.items[i].name;
     if (name_len) *name_len = t->enum_.items[i].name_len;
     if (value) *value = t->enum_.items[i].value;
+}
+size_t           chc_type_enum_find(const chc_type *t, int64_t value) {
+    if (!t || !chc__kind_is_enum(t->kind)) return SIZE_MAX;
+    if (t->enum_.ascending) {
+        size_t lo = 0, hi = t->enum_.n;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (t->enum_.items[mid].value < value) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo < t->enum_.n && t->enum_.items[lo].value == value ? lo : SIZE_MAX;
+    }
+    for (size_t i = 0; i < t->enum_.n; i++)
+        if (t->enum_.items[i].value == value) return i;
+    return SIZE_MAX;
 }
 
 const char *
@@ -1575,6 +1595,8 @@ chc__type_push_enum(const chc_alloc *al, chc_type *parent,
     parent->enum_.items[n].name = nm;
     parent->enum_.items[n].name_len = name_len;
     parent->enum_.items[n].value = value;
+    parent->enum_.ascending = n == 0 || (parent->enum_.ascending &&
+        parent->enum_.items[n - 1].value < parent->enum_.items[n].value);
     parent->enum_.n = n + 1;
     return CHC_OK;
 }

@@ -139,3 +139,12 @@ few bytes:
   read as the next packet. `CHC_MAX_NESTED_EXCEPTIONS` (64) bounds the chain.
 - More than `CHC_MAX_EMPTY_FRAMES` (64) consecutive empty compressed frames
   fail the read. A valid empty frame still precedes data as before.
+
+## 0004-enum-value-lookup.patch
+
+`chc_type_enum_find()` returns the index of the first item whose value equals
+the one given, or `SIZE_MAX`. The type parser records whether an enum's values
+are strictly ascending in declaration order, as ClickHouse declares them. Such
+enums are searched by bisection; any other order keeps the linear scan, so a
+repeated value still resolves to its first name. The PHP adapter uses it to
+read Enum8 and Enum16 cells and to check integer Enum values it writes.

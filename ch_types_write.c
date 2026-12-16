@@ -689,14 +689,7 @@ static int ch_enum_cell(zval *value, const chc_type *type, bool allow_null, uint
 		}
 	} else if (Z_TYPE_P(value) == IS_LONG) {
 		number = Z_LVAL_P(value);
-		for (size_t i = 0; i < count; ++i) {
-			const char *name;
-			size_t length;
-			int64_t candidate;
-			chc_type_enum_at(type, i, &name, &length, &candidate);
-			if (candidate == number) { found = true; break; }
-		}
-		if (!found) {
+		if (chc_type_enum_find(type, number) == SIZE_MAX) {
 			size_t length;
 			const char *name = chc_type_name(type, &length);
 			return ch_write_error("Enum integer value %" PRId64 " is not declared in %.*s", number, (int)length, name);
