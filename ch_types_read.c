@@ -468,16 +468,13 @@ static int ch_read_scalar(zval *out, const chc_type *type, const chc_column *col
 		ch_read_ipv6(out, bytes);
 		break;
 	case CHC_ENUM8: case CHC_ENUM16: {
-		int64_t value = ch_read_i64(bytes, width);
-		size_t count = chc_type_enum_count(type);
-		for (size_t i = 0; i < count; ++i) {
-			const char *name;
-			size_t length;
-			int64_t candidate;
-			chc_type_enum_at(type, i, &name, &length, &candidate);
-			if (candidate == value) { ZVAL_STRINGL(out, name, length); return SUCCESS; }
-		}
-		return ch_read_error("Invalid Enum value");
+		size_t index = chc_type_enum_find(type, ch_read_i64(bytes, width));
+		if (index == SIZE_MAX) return ch_read_error("Invalid Enum value");
+		const char *name;
+		size_t length;
+		chc_type_enum_at(type, index, &name, &length, NULL);
+		ZVAL_STRINGL(out, name, length);
+		return SUCCESS;
 	}
 	default:
 		return ch_read_type_error("convertToZval: unsupported type code: ", type);

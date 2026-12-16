@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - IPv6 results are formatted directly in glibc `inet_ntop()` text. 65,536 rows,
   two IPv6 columns: `select()` 83.95 → 61.51 ms, TSV export 91.74 → 67.96 ms
   (median of seven 31-query medians, wire mock, Linux x86-64 Xeon @ 2.30GHz).
+- Enum reads and integer Enum writes bisect ascending declarations, as ClickHouse
+  26.6 sends them. `select()`, 200,000 rows of a 1,000-value Enum16: 311.41 →
+  42.05 ms (median of three 21-query medians, Linux x86-64 Xeon @ 2.10GHz).
 
 ### For contributors
 
