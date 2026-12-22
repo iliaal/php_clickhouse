@@ -77,9 +77,9 @@ static void ch_read_unsigned(zval *out, uint64_t value)
 	if (value <= (uint64_t)ZEND_LONG_MAX) {
 		ZVAL_LONG(out, (zend_long)value);
 	} else {
-		char buffer[32];
-		int length = snprintf(buffer, sizeof(buffer), "%" PRIu64, value);
-		ZVAL_STRINGL(out, buffer, (size_t)length);
+		char buffer[40];
+		size_t length = ch_u128_format(ch_u128_from_u64(value), buffer);
+		ZVAL_STRINGL(out, buffer, length);
 	}
 }
 
