@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Numeric connection options, such as `receive_timeout` and `port`, throw for
   a fractional float or numeric string instead of truncating it, so
   `receive_timeout => 0.5` no longer turns the receive timeout off.
+- Float inserts into `DateTime64` and `Time64` no longer store some values one
+  tick low: `260.816` in a `Time64(3)` column is `00:04:20.816`, not
+  `00:04:20.815`. Digits finer than the column's precision are still truncated.
 
 ### Performance
 
