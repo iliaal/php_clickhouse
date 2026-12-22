@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Unsigned integer results above the PHP integer limit reuse the existing
+  decimal formatter instead of printf formatting. Selecting 65,536 large
+  UInt64 event IDs with `FETCH_COLUMN` took 13.56 ms instead of 22.08 ms
+  (Linux x86-64, AMD EPYC 9V74, PHP 8.4.28, ClickHouse 26.6.2.81);
+  scalar, nested and stream output is unchanged.
 - `selectToStream()` copies unescaped text runs in one append for TSV cells
   and column names. Exporting 65,536 rows with URL and message columns took
   26.56 ms instead of 30.57 ms on Linux x86-64 (ClickHouse 26.6.2.81,
