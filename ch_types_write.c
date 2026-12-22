@@ -585,12 +585,16 @@ static int ch_temporal_cell(zval *value, const chc_type *type, bool allow_null, 
 			if (number > (INT64_MAX - fraction) / scale || number < INT64_MIN / scale) return ch_write_error("DateTime64 value out of representable range for this precision");
 			number = number * scale + fraction;
 		} else if (Z_TYPE_P(value) == IS_DOUBLE) {
-			double seconds;
+			double seconds, ticks, nearest;
 			if (precision >= 7) return ch_write_error(kind == CHC_DATETIME64 ? "DateTime64 precision >= 7 cannot be set from a float without precision loss; pass a formatted date string for sub-microsecond precision" : "Time64 precision >= 7 cannot be set from a float without precision loss; pass an integer number of seconds");
 			CH_WRITE_TRY(ch_strict_double(value, label, allow_null, &seconds));
-			seconds *= (double)scale;
-			if (!(seconds >= -9223372036854775808.0 && seconds < 9223372036854775808.0)) return ch_write_error("%s value out of representable 64-bit range", label);
-			number = (int64_t)seconds;
+			ticks = seconds * (double)scale;
+			/* 260.816 * 1000 is just under 260816. Take the nearest tick when it
+			 * converts back to the same float; finer fractions are truncated. */
+			nearest = round(ticks);
+			if (nearest / (double)scale == seconds) ticks = nearest;
+			if (!(ticks >= -9223372036854775808.0 && ticks < 9223372036854775808.0)) return ch_write_error("%s value out of representable 64-bit range", label);
+			number = (int64_t)ticks;
 		} else {
 			CH_WRITE_TRY(ch_strict_i64(value, label, allow_null, &number));
 			if (number > INT64_MAX / scale || number < INT64_MIN / scale) return ch_write_error("%s seconds value out of representable range for this precision", label);

@@ -232,7 +232,7 @@ foreach ($ch-&gt;select("SELECT id, ts, tag FROM events ORDER BY id",
 <ul>
 <li><code>Date</code>, <code>DateTime</code>, <code>IPv4</code>, <code>IPv6</code> treat a PHP string as a <em>textual</em> representation (a <code>Y-m-d</code> date, a dotted-quad/colon address), not a numeric form. To pass the integer form, pass an actual int.</li>
 <li><code>Time</code> and <code>Time64</code> accept <strong>numeric seconds only</strong>; a <code>"HH:MM:SS"</code> string is rejected on write.</li>
-<li><code>DateTime64</code> / <code>Time64</code> at precision ≥ 7 (sub-microsecond) reject float input, since a float can't represent nanosecond-since-epoch values exactly. Pass an integer or a formatted string instead. An integer is read as <strong>whole seconds</strong> and scaled to the column's precision on write, not as raw ticks. (Reads return raw ticks by default; see the coercion table above for the write-seconds / read-ticks asymmetry.)</li>
+<li><code>DateTime64</code> / <code>Time64</code> at precision ≥ 7 (sub-microsecond) reject float input, since a float can't represent nanosecond-since-epoch values exactly. Pass an integer or a formatted string instead. At lower precisions a float such as <code>260.816</code> is stored as that exact tick, and digits finer than the column's precision are truncated. An integer is read as <strong>whole seconds</strong> and scaled to the column's precision on write, not as raw ticks. (Reads return raw ticks by default; see the coercion table above for the write-seconds / read-ticks asymmetry.)</li>
 </ul>
 <p>Nested-type recursion (arrays, tuples, maps) is capped at depth 32.</p>
 
