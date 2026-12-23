@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A fractional float bound to a `Decimal`, `DateTime64` or `String` parameter is
+  sent with the digits `var_export()` prints: `19.99` for `{price:Decimal(10,2)}`
+  is 19.99, not 19.98. It had 17 digits, and the server cut those past the scale.
 - Numeric connection options, such as `receive_timeout` and `port`, throw for
   a fractional float or numeric string instead of truncating it, so
   `receive_timeout => 0.5` no longer turns the receive timeout off.

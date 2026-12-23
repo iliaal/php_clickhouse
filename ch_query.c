@@ -20,6 +20,7 @@
 #include "ext/json/php_json.h"
 #include "ext/standard/php_math.h"
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #ifdef PHP_WIN32
@@ -30,6 +31,7 @@
 
 #define CH_ERROR_MAX_LEN 4096
 #define CH_PARAM_ARRAY_MAX_DEPTH 32
+#define CH_FLOAT_DIGITS 17
 
 void ch_annotate_local_exception(zend_string *query_id)
 {
@@ -294,8 +296,8 @@ uint64_t ch_monotonic_ns(void)
 #endif
 }
 
-static int ch_format_scalar_qid(zend_string **out, zval *value, zend_string *query_id,
-	clickhouse_object *obj)
+static int ch_format_scalar_qid(zend_string **out, zval *value, int precision,
+	zend_string *query_id, clickhouse_object *obj)
 {
 	zval held;
 	char buffer[64];
@@ -310,10 +312,14 @@ static int ch_format_scalar_qid(zend_string **out, zval *value, zend_string *que
 			*out = zend_string_init(buffer, (size_t)length, 0);
 			break;
 		}
-		case IS_DOUBLE:
-			php_gcvt(Z_DVAL(held), 17, '.', 'e', buffer);
+		case IS_DOUBLE: {
+			/* Whole numbers keep 17 digits, which spell them exactly below 1e17. */
+			double whole;
+			if (modf(Z_DVAL(held), &whole) == 0.0) precision = CH_FLOAT_DIGITS;
+			php_gcvt(Z_DVAL(held), precision, '.', 'e', buffer);
 			*out = zend_string_init(buffer, strlen(buffer), 0);
 			break;
+		}
 		case IS_ARRAY:
 		case IS_RESOURCE:
 			zval_ptr_dtor(&held);
@@ -332,7 +338,7 @@ static int ch_format_scalar_qid(zend_string **out, zval *value, zend_string *que
 
 int ch_format_scalar(zend_string **out, zval *value)
 {
-	return ch_format_scalar_qid(out, value, NULL, NULL);
+	return ch_format_scalar_qid(out, value, CH_FLOAT_DIGITS, NULL, NULL);
 }
 
 static bool ch_unwrap(const char **type, size_t *length, const char *prefix, size_t prefix_length)
@@ -368,6 +374,17 @@ static bool ch_type_null(const char *type, size_t length)
 	return ch_unwrap(&type, &length, "Nullable(", 9);
 }
 
+/* php_gcvt() precision for a PHP float bound to a parameter of this type. The
+ * server cuts digits past a Decimal or DateTime64 scale, so the 17-digit
+ * 19.989999999999998 would bind 19.99 as 19.98; -1 gives the shortest text
+ * that reads back as the same double. Types that name Float or Double keep 17
+ * digits: the server's default Float64 parser reads "1.86" one bit off. */
+static int ch_type_float_digits(const char *type, size_t length)
+{
+	return ch_find_ascii_ci(type, length, "float", 5) || ch_find_ascii_ci(type, length, "double", 6)
+		? CH_FLOAT_DIGITS : -1;
+}
+
 static bool ch_bare_number(const zend_string *value)
 {
 	const char *text = ZSTR_VAL(value);
@@ -396,7 +413,7 @@ static int ch_format_param(zend_string **out, zval *value,
 	*out = NULL;
 	ZVAL_COPY_DEREF(&held, value);
 	if (Z_TYPE(held) != IS_ARRAY) {
-		result = ch_format_scalar_qid(out, &held, query_id, obj);
+		result = ch_format_scalar_qid(out, &held, ch_type_float_digits(type, type_length), query_id, obj);
 		zval_ptr_dtor(&held);
 		return result;
 	}
@@ -412,6 +429,7 @@ static int ch_format_param(zend_string **out, zval *value,
 	}
 	bool quote = ch_type_quotes(type, type_length);
 	bool nullable = ch_type_null(type, type_length);
+	int digits = ch_type_float_digits(type, type_length);
 	const char *nested = type;
 	size_t nested_length = type_length;
 	bool nested_array = ch_array_inner(&nested, &nested_length);
@@ -440,7 +458,7 @@ static int ch_format_param(zend_string **out, zval *value,
 			}
 			smart_str_append(&buffer, scalar);
 		} else {
-			if (ch_format_scalar_qid(&scalar, &cell, query_id, obj) != SUCCESS) { zval_ptr_dtor(&cell); goto cleanup; }
+			if (ch_format_scalar_qid(&scalar, &cell, digits, query_id, obj) != SUCCESS) { zval_ptr_dtor(&cell); goto cleanup; }
 			if (quote) {
 				smart_str_appendc(&buffer, '\'');
 				for (size_t i = 0; i < ZSTR_LEN(scalar); ++i) {
@@ -758,7 +776,7 @@ static int ch_merge_settings(ch_query *query, clickhouse_object *obj, zval *sett
 			zval_ptr_dtor(&held);
 			return ch_fail_qid(!name ? "setting keys must be strings" : "setting key must not be empty", query->query_id);
 		}
-		if (ch_format_scalar_qid(&formatted, value, query->query_id, obj) != SUCCESS) { zval_ptr_dtor(&held); return FAILURE; }
+		if (ch_format_scalar_qid(&formatted, value, CH_FLOAT_DIGITS, query->query_id, obj) != SUCCESS) { zval_ptr_dtor(&held); return FAILURE; }
 		ZVAL_STR(&entry, formatted);
 		zend_hash_update(&query->settings, name, &entry);
 	} ZEND_HASH_FOREACH_END();
