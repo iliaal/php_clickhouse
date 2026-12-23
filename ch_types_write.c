@@ -675,43 +675,81 @@ static int ch_ip_cell(zval *value, bool ipv6, bool allow_null, uint8_t *out)
 	return SUCCESS;
 }
 
-static int ch_enum_cell(zval *value, const chc_type *type, bool allow_null, uint8_t *out)
+/* Index the names only from both bounds up, so small columns skip building it. */
+#define CH_ENUM_HASH_MIN_ROWS 64
+#define CH_ENUM_HASH_MIN_NAMES 16
+
+static void ch_index_enum_names(ch_owned_column *column, const chc_type *type)
 {
-	int64_t number = 0;
-	bool found = false;
 	size_t count = chc_type_enum_count(type);
-	ZVAL_DEREF(value);
-	if (Z_TYPE_P(value) == IS_NULL) {
-		if (!allow_null) return ch_write_error("null cannot be assigned to non-Nullable Enum column");
-		for (size_t i = 0; i < count; ++i) {
-			const char *name;
-			size_t length;
-			int64_t candidate;
-			chc_type_enum_at(type, i, &name, &length, &candidate);
-			if (!found || candidate < number) number = candidate;
-			found = true;
-		}
-	} else if (Z_TYPE_P(value) == IS_LONG) {
-		number = Z_LVAL_P(value);
-		if (chc_type_enum_find(type, number) == SIZE_MAX) {
-			size_t length;
-			const char *name = chc_type_name(type, &length);
-			return ch_write_error("Enum integer value %" PRId64 " is not declared in %.*s", number, (int)length, name);
-		}
-	} else {
-		zend_string *string = ch_value_string(value);
-		if (!string) return FAILURE;
-		for (size_t i = 0; i < count; ++i) {
-			const char *name;
-			size_t length;
-			chc_type_enum_at(type, i, &name, &length, &number);
-			if (length == ZSTR_LEN(string) && !memcmp(name, ZSTR_VAL(string), length)) { found = true; break; }
-		}
-		int status = found ? SUCCESS : ch_write_error("Enum value '%s' is not declared", ZSTR_VAL(string));
-		zend_string_release(string);
-		if (status != SUCCESS) return status;
+	zend_hash_init(&column->dictionary, (uint32_t)count, NULL, NULL, 0);
+	column->dictionary_initialized = true;
+	for (size_t i = 0; i < count; ++i) {
+		const char *name;
+		size_t length;
+		int64_t number;
+		zval entry;
+		chc_type_enum_at(type, i, &name, &length, &number);
+		ZVAL_LONG(&entry, (zend_long)number);
+		zend_hash_str_add(&column->dictionary, name, length, &entry);
 	}
-	ch_store_le(out, (uint64_t)number, chc_type_elem_size(type));
+}
+
+static bool ch_enum_value(ch_owned_column *column, const chc_type *type, zend_string *string, int64_t *out)
+{
+	size_t count = chc_type_enum_count(type);
+	if (column->column.n_rows >= CH_ENUM_HASH_MIN_ROWS && count >= CH_ENUM_HASH_MIN_NAMES) {
+		zval *known;
+		if (!column->dictionary_initialized) ch_index_enum_names(column, type);
+		known = zend_hash_find(&column->dictionary, string);
+		if (known) *out = Z_LVAL_P(known);
+		return known != NULL;
+	}
+	for (size_t i = 0; i < count; ++i) {
+		const char *name;
+		size_t length;
+		chc_type_enum_at(type, i, &name, &length, out);
+		if (length == ZSTR_LEN(string) && !memcmp(name, ZSTR_VAL(string), length)) return true;
+	}
+	return false;
+}
+
+static int ch_build_enums(ch_owned_column *column, const chc_type *type, bool allow_null)
+{
+	size_t width = chc_type_elem_size(type), row = 0;
+	int64_t lowest = 0;
+	zval *value;
+	ch_allocate_fixed(column, width);
+	if (allow_null) {
+		/* A null cell carries the lowest declared value under its null flag. */
+		for (size_t i = 0; i < chc_type_enum_count(type); ++i) {
+			int64_t candidate;
+			chc_type_enum_at(type, i, NULL, NULL, &candidate);
+			if (!i || candidate < lowest) lowest = candidate;
+		}
+	}
+	ZEND_HASH_FOREACH_VAL(Z_ARRVAL(column->values), value) {
+		int64_t number = lowest;
+		ZVAL_DEREF(value);
+		if (Z_TYPE_P(value) == IS_NULL) {
+			if (!allow_null) return ch_write_error("null cannot be assigned to non-Nullable Enum column");
+		} else if (Z_TYPE_P(value) == IS_LONG) {
+			number = Z_LVAL_P(value);
+			if (chc_type_enum_find(type, number) == SIZE_MAX) {
+				size_t length;
+				const char *name = chc_type_name(type, &length);
+				return ch_write_error("Enum integer value %" PRId64 " is not declared in %.*s", number, (int)length, name);
+			}
+		} else {
+			zend_string *string = ch_value_string(value);
+			int status = SUCCESS;
+			if (!string) return FAILURE;
+			if (!ch_enum_value(column, type, string, &number)) status = ch_write_error("Enum value '%s' is not declared", ZSTR_VAL(string));
+			zend_string_release(string);
+			if (status != SUCCESS) return status;
+		}
+		ch_store_le((uint8_t *)column->data + row++ * width, (uint64_t)number, width);
+	} ZEND_HASH_FOREACH_END();
 	return SUCCESS;
 }
 
@@ -794,7 +832,6 @@ static int ch_fixed_cell(zval *value, const chc_type *type, bool allow_null, uin
 		case CHC_UUID: return ch_uuid_cell(value, allow_null, out, "UUID format error");
 		case CHC_IPV4: return ch_ip_cell(value, false, allow_null, out);
 		case CHC_IPV6: return ch_ip_cell(value, true, allow_null, out);
-		case CHC_ENUM8: case CHC_ENUM16: return ch_enum_cell(value, type, allow_null, out);
 		case CHC_DECIMAL32: case CHC_DECIMAL64: case CHC_DECIMAL128: return ch_decimal_cell(value, type, allow_null, out);
 		case CHC_FIXED_STRING: {
 			zend_string *string;
@@ -1327,7 +1364,6 @@ static int ch_fill_column(ch_owned_column *column, const chc_type *type,
 		case CHC_FLOAT32: case CHC_FLOAT64: case CHC_BOOL:
 		case CHC_DATE: case CHC_DATE32: case CHC_DATETIME: case CHC_DATETIME64: case CHC_TIME: case CHC_TIME64:
 		case CHC_UUID: case CHC_IPV4: case CHC_IPV6:
-		case CHC_ENUM8: case CHC_ENUM16:
 		case CHC_DECIMAL32: case CHC_DECIMAL64: case CHC_DECIMAL128:
 		case CHC_FIXED_STRING: {
 			size_t width = chc_type_elem_size(type);
@@ -1339,6 +1375,7 @@ static int ch_fill_column(ch_owned_column *column, const chc_type *type,
 			} ZEND_HASH_FOREACH_END();
 			break;
 		}
+		case CHC_ENUM8: case CHC_ENUM16: result = ch_build_enums(column, type, allow_null); break;
 		case CHC_STRING: result = ch_build_strings(column, false, allow_null); break;
 		case CHC_JSON: result = ch_build_strings(column, true, allow_null); break;
 		case CHC_ARRAY: result = ch_build_array(column, type, depth, allow_null); break;

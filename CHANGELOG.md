@@ -59,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Enum reads and integer Enum writes bisect ascending declarations, as ClickHouse
   26.6 sends them. `select()`, 200,000 rows of a 1,000-value Enum16: 311.41 →
   42.05 ms (median of three 21-query medians, Linux x86-64 Xeon @ 2.10GHz).
+- Enum names are found by hash when a column has at least 64 cells and 16 names. `insert()` of
+  65,536 rows with a 1,000-value Enum16: 140.91 → 7.10 ms; 50-value Enum8: 15.55 → 5.63 ms (median of
+  five medians, `async_insert=0`, Linux x86-64 Xeon @ 2.30GHz, PHP 8.3.6, ClickHouse 26.6.2.81).
 
 ### For contributors
 
