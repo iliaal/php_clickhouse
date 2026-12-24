@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.3] - 2026-12-24
+
 ### Fixed
 
 - A PHP float inserted into a `Decimal` column keeps the digits past its 14th:
@@ -1441,7 +1443,8 @@ own way.
   emits a clear "unsupported" warning. Full Windows build of the
   vendored zstd + absl + lz4 + cityhash is a separate project.
 
-[Unreleased]: https://github.com/iliaal/php_clickhouse/compare/0.15.2...HEAD
+[Unreleased]: https://github.com/iliaal/php_clickhouse/compare/0.15.3...HEAD
+[0.15.3]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.3
 [0.15.2]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.2
 [0.15.1]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.1
 [0.15.0]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.0
