@@ -357,13 +357,20 @@ static bool ch_array_inner(const char **type, size_t *length)
 	return ch_unwrap(type, length, "Array(", 6);
 }
 
+/* Float32 and Float64 and the other names the server takes for them. */
+static const char *ch_float_names[] = {"float", "double", "real", "single"};
+
 static bool ch_type_quotes(const char *type, size_t length)
 {
-	static const char *bare[] = {"Int", "UInt", "Float", "Decimal", "Bool"};
+	static const char *bare[] = {"Int", "UInt", "Decimal", "Bool"};
 	while (ch_unwrap(&type, &length, "Nullable(", 9) || ch_unwrap(&type, &length, "LowCardinality(", 15)) {}
 	for (size_t i = 0; i < sizeof(bare) / sizeof(bare[0]); ++i) {
 		size_t n = strlen(bare[i]);
 		if (length >= n && !memcmp(type, bare[i], n)) return false;
+	}
+	for (size_t i = 0; i < sizeof(ch_float_names) / sizeof(ch_float_names[0]); ++i) {
+		size_t n = strlen(ch_float_names[i]);
+		if (length >= n && ch_find_ascii_ci(type, n, ch_float_names[i], n)) return false;
 	}
 	return true;
 }
@@ -374,14 +381,36 @@ static bool ch_type_null(const char *type, size_t length)
 	return ch_unwrap(&type, &length, "Nullable(", 9);
 }
 
+/* Whether the declared type names `name` as a type. A plain substring search
+ * would also find "real" in DateTime64(3, 'America/Montreal'). */
+static bool ch_type_names(const char *type, size_t length, const char *name, size_t name_length)
+{
+	const char *end = type + length, *at = type;
+
+	while ((at = ch_find_ascii_ci(at, (size_t)(end - at), name, name_length)) != NULL) {
+		const char *after = at + name_length;
+		char before = at == type ? '(' : at[-1];
+
+		while (after < end && *after == ' ') after++;
+		if ((before == '(' || before == ',' || before == ' ')
+				&& (after == end || *after == ')' || *after == ',')) {
+			return true;
+		}
+		at++;
+	}
+	return false;
+}
+
 /* php_gcvt() precision for a PHP float bound to a parameter of this type. The
  * server cuts digits past a Decimal or DateTime64 scale, so the 17-digit
  * 19.989999999999998 would bind 19.99 as 19.98; -1 gives the shortest text
- * that reads back as the same double. Types that name Float or Double keep 17
- * digits: the server's default Float64 parser reads "1.86" one bit off. */
+ * that reads back as the same double. Float types keep 17 digits: the server's
+ * default Float64 parser reads "1.86" one bit off. */
 static int ch_type_float_digits(const char *type, size_t length)
 {
+	/* "float" and "double" also match inside Float64 and DOUBLE PRECISION. */
 	return ch_find_ascii_ci(type, length, "float", 5) || ch_find_ascii_ci(type, length, "double", 6)
+		|| ch_type_names(type, length, "real", 4) || ch_type_names(type, length, "single", 6)
 		? CH_FLOAT_DIGITS : -1;
 }
 

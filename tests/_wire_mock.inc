@@ -12,6 +12,8 @@ function wire_mock_code(): string
 $hello = hex2bin($argv[1]);
 /* "@path" names a file holding the raw response, for replies too large for argv. */
 $response = $argv[2] !== "" && $argv[2][0] === "@" ? file_get_contents(substr($argv[2], 1)) : hex2bin($argv[2]);
+/* Optional file that receives everything the client sends after its hello. */
+$capture = $argv[3] ?? "";
 $server = stream_socket_server("tcp://127.0.0.1:0", $errno, $error);
 if (!$server) {
     fwrite(STDERR, "$errno: $error\n");
@@ -56,7 +58,8 @@ while (microtime(true) < $deadline) {
         continue;
     }
     fwrite($peer, $hello);
-    drain_idle($peer, 150000, 50000, 2.0);
+    $sent = drain_idle($peer, 150000, 50000, 2.0);
+    if ($capture !== "") file_put_contents($capture, $sent, FILE_APPEND);
     if ($response !== "") fwrite($peer, $response);
     stream_socket_shutdown($peer, STREAM_SHUT_WR);
     drain_idle($peer, 3000000, 3000000, 3.0);
@@ -66,7 +69,7 @@ fclose($server);
 PHP;
 }
 
-function wire_mock_start(string $helloHex, string $responseHex): array
+function wire_mock_start(string $helloHex, string $responseHex, string $capture = ""): array
 {
     static $file = null;
     if ($file === null) {
@@ -78,7 +81,7 @@ function wire_mock_start(string $helloHex, string $responseHex): array
             @unlink($file);
         });
     }
-    $process = proc_open([PHP_BINARY, "-n", "-f", $file, $helloHex, $responseHex], [
+    $process = proc_open([PHP_BINARY, "-n", "-f", $file, $helloHex, $responseHex, $capture], [
         0 => ["pipe", "r"],
         1 => ["pipe", "w"],
         2 => ["pipe", "w"],
@@ -219,9 +222,9 @@ function wire_default_hello_hex(): string
 
 /* Run $op(ClickHouse) against one scripted peer; returns ["ok", value] or
  * ["exception", message], plus a mock status entry if the peer misbehaved. */
-function wire_run(string $helloHex, string $responseHex, callable $op): array
+function wire_run(string $helloHex, string $responseHex, callable $op, string $capture = ""): array
 {
-    $mock = wire_mock_start($helloHex, $responseHex);
+    $mock = wire_mock_start($helloHex, $responseHex, $capture);
     try {
         $client = new ClickHouse(wire_mock_config($mock[2]));
         try {

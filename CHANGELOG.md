@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- PHP arrays bind to `Array(REAL)`, `Array(SINGLE)`, `Array(Double)` and the
+  other float type aliases; the server refused the quoted elements. A float
+  bound to a `REAL` or `SINGLE` parameter is sent with 17 digits, as for
+  `Float32`.
 - A fractional float bound to a `Decimal`, `DateTime64` or `String` parameter is
   sent with the digits `var_export()` prints: `19.99` for `{price:Decimal(10,2)}`
   is 19.99, not 19.98. It had 17 digits, and the server cut those past the scale.
