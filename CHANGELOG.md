@@ -11,10 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A PHP float inserted into a `Decimal` column keeps the digits past its 14th:
   `1234567890123.45` was stored as `1234567890123.4`, and `12345678901234.56`
-  as `12345678901235`.
+  as `12345678901235`. Columns whose scale can hold them also store a computed
+  float's trailing digits: `0.1 + 0.2` in `Decimal(38,18)` is
+  `0.30000000000000004`.
 - Floats that PHP prints with an exponent, such as `0.00001` and `1.0e14`, insert
   into `Decimal` columns that can hold them instead of throwing "not a valid
   decimal number".
+
+### Performance
+
+- `insert()` of 100,000 rows with two float prices in `Decimal(18,2)` and `(18,4)`
+  took 12.8 ms instead of 71.4 ms (median of 31, PHP 8.3.6, Linux x86-64 Intel
+  Xeon @ 2.10GHz). Floats with 16 or 17 digits take about 0.6 us longer each.
+
+## [0.15.2] - 2026-12-24
+
+### Fixed
+
 - PHP arrays bind to `Array(REAL)`, `Array(SINGLE)`, `Array(Double)` and the
   other float type aliases; the server refused the quoted elements. A float
   bound to a `REAL` or `SINGLE` parameter is sent with 17 digits, as for
@@ -31,9 +44,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
-- `insert()` of 100,000 rows with two float prices in `Decimal(18,2)` and `(18,4)`
-  took 12.8 ms instead of 71.4 ms (median of 31, PHP 8.3.6, Linux x86-64 Intel
-  Xeon @ 2.10GHz). Floats with 16 or 17 digits take about 0.6 us longer each.
 - Unsigned integer results above the PHP integer limit reuse the existing
   decimal formatter instead of printf formatting. Selecting 65,536 large
   UInt64 event IDs with `FETCH_COLUMN` took 13.56 ms instead of 22.08 ms
@@ -87,6 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Test 324 covers the retained size.
 - `0003-hostile-server-limits.patch` now ends with a newline and applies with
   `git apply`.
+- Updated the bundled ZSTD to 1.6.0, which includes upstream's fix for
+  CVE-2026-124851.
 
 ## [0.15.1] - 2026-11-22
 
@@ -1420,7 +1432,9 @@ own way.
   emits a clear "unsupported" warning. Full Windows build of the
   vendored zstd + absl + lz4 + cityhash is a separate project.
 
-[Unreleased]: https://github.com/iliaal/php_clickhouse/compare/0.15.0...HEAD
+[Unreleased]: https://github.com/iliaal/php_clickhouse/compare/0.15.2...HEAD
+[0.15.2]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.2
+[0.15.1]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.1
 [0.15.0]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.0
 [0.14.0]: https://github.com/iliaal/php_clickhouse/releases/tag/0.14.0
 [0.13.2]: https://github.com/iliaal/php_clickhouse/releases/tag/0.13.2
