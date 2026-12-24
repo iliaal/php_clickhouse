@@ -893,13 +893,11 @@ static int ch_stream_append_cell(smart_str *buffer, zval *cell, ch_stream_format
 	zend_string *text;
 	if (Z_TYPE_P(cell) == IS_NULL) { smart_str_appendl(buffer, "\\N", 2); return SUCCESS; }
 	if (Z_TYPE_P(cell) == IS_DOUBLE) {
-		/* PHP 8.5 warns when zval_get_string() meets NAN. php_gcvt() at the
-		 * precision setting is the same spelling (NAN, INF, -INF, -0, 1.0E+25)
-		 * without that warning. */
-		char number[128];
-		int precision = (int)EG(precision);
-		if (precision > 100) precision = 100;
-		php_gcvt(Z_DVAL_P(cell), precision, '.', 'E', number);
+		/* The fewest digits that read back as the same float. A string cast
+		 * would round to the precision setting, 14 digits by default, and
+		 * warn on NAN since PHP 8.5. */
+		char number[32];
+		php_gcvt(Z_DVAL_P(cell), -1, '.', 'E', number);
 		smart_str_appends(buffer, number);
 		return SUCCESS;
 	}

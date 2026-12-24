@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Floats that PHP prints with an exponent, such as `0.00001` and `1.0e14`, insert
   into `Decimal` columns that can hold them instead of throwing "not a valid
   decimal number".
+- `selectToStream()` writes floats with the fewest digits that read back the
+  same. It kept 14 by default, so `12345678901234.56` was exported as
+  `12345678901235`. `0.1 + 0.2` is now `0.30000000000000004`, not `0.3`.
 - `Enum` labels with escapes read and insert as their real text: a quote no
   longer makes the column unsupported, and `\\` reads as one backslash.
 
