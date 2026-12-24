@@ -1,6 +1,6 @@
 # Local compression patches
 
-The LZ4 1.11.1 and ZSTD 1.5.7 sources carry no local patches. Add a new patch
+The LZ4 1.11.1 and ZSTD 1.6.0 sources carry no local patches. Add a new patch
 under `patches/` with a level-two heading here that names its file.
 
 Retired patches:

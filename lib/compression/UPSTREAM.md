@@ -1,7 +1,7 @@
 # Compression sources
 
 `lz4/` holds LZ4 1.11.1 from `lz4/lz4` tag `v1.11.1` (`lib/`). `zstd/`
-holds ZSTD 1.5.7 from `facebook/zstd` tag `v1.5.7` (`lib/`, plus the
+holds ZSTD 1.6.0 from `facebook/zstd` tag `v1.6.0` (`lib/`, plus the
 repository's `LICENSE`). Only the sources `config.m4` and `config.w32`
 compile, the headers they include, and each library's license are retained.
 `.upstream/lz4.yml` and `.upstream/zstd.yml` record the pinned versions.

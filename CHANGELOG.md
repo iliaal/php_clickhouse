@@ -78,6 +78,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Test 324 covers the retained size.
 - `0003-hostile-server-limits.patch` now ends with a newline and applies with
   `git apply`.
+- Updated the bundled ZSTD to 1.6.0, which includes upstream's fix for
+  CVE-2026-124851.
 
 ## [0.15.1] - 2026-11-22
 
