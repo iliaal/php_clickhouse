@@ -8,6 +8,8 @@ if test "$PHP_CLICKHOUSE" != "no"; then
   PHP_SUBST(CLICKHOUSE_SHARED_LIBADD)
   CFLAGS="$CFLAGS -std=c11 -D_GNU_SOURCE -fvisibility=hidden -Wall -DZSTD_DISABLE_ASM"
 
+  PHP_ADD_LIBRARY(m, 1, CLICKHOUSE_SHARED_LIBADD)
+
   if test "$PHP_CLICKHOUSE_OPENSSL" != "no"; then
     AC_CHECK_HEADER([openssl/ssl.h], [], [
       AC_MSG_ERROR([--enable-clickhouse-openssl was requested but openssl/ssl.h was not found. Install the OpenSSL development package (e.g. libssl-dev / openssl-devel) or drop the flag.])
