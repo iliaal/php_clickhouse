@@ -184,13 +184,13 @@ check_type_spelling(const chc_type *type)
 {
     size_t len = 0;
     const char *name = chc_type_name(type, &len);
-    char formatted[128];
-    memset(formatted, 0xa5, sizeof formatted);
-    CHECK(len < sizeof formatted);
-    CHECK_EQ_U64(chc_type_format(type, formatted, sizeof formatted), len);
-    if (len < sizeof formatted) {
-        CHECK(memcmp(formatted, name, len) == 0);
-        CHECK(formatted[len] == '\0');
+    char spelling[128];
+    CHECK(name != NULL);
+    CHECK(len < sizeof spelling);
+    /* The name may borrow from a shared buffer; read every byte of it. */
+    if (name && len < sizeof spelling) {
+        memcpy(spelling, name, len);
+        CHECK(memchr(spelling, '\0', len) == NULL);
     }
     for (size_t i = 0; i < chc_type_n_children(type); ++i)
         check_type_spelling(chc_type_child(type, i));

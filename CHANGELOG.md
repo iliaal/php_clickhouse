@@ -17,12 +17,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Floats that PHP prints with an exponent, such as `0.00001` and `1.0e14`, insert
   into `Decimal` columns that can hold them instead of throwing "not a valid
   decimal number".
+- `Enum` labels with escapes read and insert as their real text: a quote no
+  longer makes the column unsupported, and `\\` reads as one backslash.
+
+### Changed
+
+- Bundle the official C client at commit
+  `9684bdd7d12a6a946dae65556f7b7560ca5973cb`.
 
 ### Performance
 
 - `insert()` of 100,000 rows with two float prices in `Decimal(18,2)` and `(18,4)`
   took 12.8 ms instead of 71.4 ms (median of 31, PHP 8.3.6, Linux x86-64 Intel
   Xeon @ 2.10GHz). Floats with 16 or 17 digits take about 0.6 us longer each.
+- Compressed inserts at the default `max_compression_chunk_size` no longer
+  build an uncompressed copy of the block first.
 
 ## [0.15.2] - 2026-12-24
 

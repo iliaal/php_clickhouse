@@ -71,7 +71,7 @@ expect_frame_error(const char *what, const fbuf *b, const chc_codec *codec,
     chc__decomp_src ds;
     chc_io dio;
     chc__decomp_src_init(&ds, &raw, codec, &al, &dio);
-    int rc = chc__decomp_read_frame(&ds, &err);
+    int rc = chc__decomp_read_frame(&ds, false, &err);
     if (rc != want_rc) {
         fprintf(stderr, "%s: FAIL: %s rc=%d want %d err='%s'\n",
                 current_test, what, rc, want_rc, err.msg);
@@ -97,6 +97,13 @@ test_frame_rejects(void)
 
     frame(&b, CHC__COMP_LZ4, 0x40000001u, 4, payload, 0);
     expect_frame_error("oversized frame", &b, &lz4, CHC_ERR_PROTOCOL);
+
+    frame(&b, CHC__COMP_LZ4, CHC__COMP_HEADER_BYTES + 4, 0, payload, 4);
+    expect_frame_error("empty original", &b, &lz4, CHC_ERR_PROTOCOL);
+
+    frame(&b, CHC__COMP_ZSTD, CHC__COMP_HEADER_BYTES + 4,
+          CHC_MAX_FRAME_SIZE + 1, payload, 4);
+    expect_frame_error("oversized original", &b, &zstd, CHC_ERR_PROTOCOL);
 
     frame(&b, 0x77, CHC__COMP_HEADER_BYTES + 4, 4, payload, 4);
     expect_frame_error("unknown method", &b, &lz4, CHC_ERR_PROTOCOL);
@@ -138,13 +145,13 @@ test_emit_frame(void)
      * frame the codec refuses. */
     static uint8_t bulk[CHC_COMPRESS_MAX_CHUNK + 1024];
     test_mem_sink_init(&sink, &io);
-    CHECK(chc__comp_emit_chunks(&io, &lz4, CHC_COMP_LZ4, bulk, sizeof bulk,
+    CHECK(test_comp_emit_chunks(&io, &lz4, CHC_COMP_LZ4, bulk, sizeof bulk,
                                 &al, &err) == CHC_OK);
     CHECK(sink.len > 0);
     test_mem_sink_free(&sink);
 
     test_mem_sink_init(&sink, &io);
-    CHECK(chc__comp_emit_chunks(&io, &lz4, CHC_COMP_NONE, bulk, sizeof bulk,
+    CHECK(test_comp_emit_chunks(&io, &lz4, CHC_COMP_NONE, bulk, sizeof bulk,
                                 &al, &err) == CHC_ERR_USAGE);
     test_mem_sink_free(&sink);
 

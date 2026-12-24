@@ -83,6 +83,15 @@ struct chc_codec {
  * a frame at 1 GiB; we stay well under it at 64 KiB. */
 #define CHC_COMPRESS_MAX_CHUNK 65535u
 
+/* Received frame cap for both compressed & original size. Default matches
+ * ClickHouse's DBMS_MAX_COMPRESSED_SIZE */
+#ifndef CHC_MAX_FRAME_SIZE
+#define CHC_MAX_FRAME_SIZE 0x40000000u
+#endif
+#if CHC_MAX_FRAME_SIZE > 0x7fffffff
+#error "CHC_MAX_FRAME_SIZE exceeds LZ4 int sizes"
+#endif
+
 /* Internal-but-exported: 128-bit CityHash. Returned as the two 64-bit
  * halves the wire-format encodes (lo first, hi second). Frozen variant
  * the server uses. */
@@ -104,7 +113,6 @@ void chc_zstd_codec_init(chc_codec *out);
 
 #ifdef CHC_IMPLEMENTATION
 
-#include <limits.h>
 #include <string.h>
 
 /* ============================================================
@@ -386,8 +394,79 @@ chc__mem_sink_free(chc__mem_sink *s)
     s->cap = s->len = 0;
 }
 
-/* Emit a buffered block as one or more compressed frames to io. */
+/* chc_io compressing every `chunk` bytes written into one
+ * frame on `out`, so a body never sits uncompressed whole. */
+typedef struct chc__frame_sink {
+    chc_io          *out;
+    const chc_codec *codec;
+    chc_compression  m;
+    const chc_alloc *al;
+    uint8_t         *buf;
+    size_t           len;
+    size_t           total;
+    size_t           chunk;
+} chc__frame_sink;
+
 static int
+chc__frame_sink_write(void *ud, const void *p, size_t n, chc_err *err)
+{
+    chc__frame_sink *s = ud;
+    const uint8_t *src = p;
+    s->total += n;
+    while (n) {
+        if (!s->len && n >= s->chunk) {
+            int rc = chc__comp_emit_frame(s->out, s->codec, s->m, src,
+                                          s->chunk, s->al, err);
+            if (rc != CHC_OK) return rc;
+            src += s->chunk;
+            n   -= s->chunk;
+            continue;
+        }
+        size_t take = s->chunk - s->len;
+        if (take > n) take = n;
+        memcpy(s->buf + s->len, src, take);
+        s->len += take;
+        src    += take;
+        n      -= take;
+        if (s->len == s->chunk) {
+            s->len = 0;
+            int rc = chc__comp_emit_frame(s->out, s->codec, s->m, s->buf,
+                                          s->chunk, s->al, err);
+            if (rc != CHC_OK) return rc;
+        }
+    }
+    return CHC_OK;
+}
+
+/* `chunk` is the frame's uncompressed size & must not be 0. */
+CHC_MAYBE_UNUSED static int
+chc__frame_sink_init(chc__frame_sink *s, chc_io *io, chc_io *out,
+                     const chc_codec *codec, chc_compression m,
+                     size_t chunk, const chc_alloc *al, chc_err *err)
+{
+    *s = (chc__frame_sink) { .out = out, .codec = codec, .m = m, .al = al,
+                             .chunk = chunk };
+    *io = (chc_io) { .ud = s, .write = chc__frame_sink_write };
+    s->buf = chc__alloc(al, chunk, err);
+    return s->buf ? CHC_OK : CHC_ERR_OOM;
+}
+
+/* Emit the partial last frame and release the staging buffer */
+CHC_MAYBE_UNUSED static int
+chc__frame_sink_finish(chc__frame_sink *s, int rc, chc_err *err)
+{
+    if (rc == CHC_OK && s->len)
+        rc = chc__comp_emit_frame(s->out, s->codec, s->m, s->buf, s->len,
+                                  s->al, err);
+    if (s->buf) s->al->free(s->al->ud, s->buf, s->chunk);
+    s->buf = NULL;
+    s->len = 0;
+    return rc;
+}
+
+/* Emit a buffered block as one or more compressed frames to io. A zero
+ * max_chunk emits one frame. */
+CHC_MAYBE_UNUSED static int
 chc__comp_emit_chunks_sized(chc_io *io, const chc_codec *codec, chc_compression m,
                       const void *src, size_t src_len, size_t max_chunk,
                       const chc_alloc *al, chc_err *err)
@@ -402,15 +481,6 @@ chc__comp_emit_chunks_sized(chc_io *io, const chc_codec *codec, chc_compression 
         left -= take;
     }
     return CHC_OK;
-}
-
-CHC_MAYBE_UNUSED static int
-chc__comp_emit_chunks(chc_io *io, const chc_codec *codec, chc_compression m,
-                      const void *src, size_t src_len,
-                      const chc_alloc *al, chc_err *err)
-{
-    return chc__comp_emit_chunks_sized(io, codec, m, src, src_len,
-                                      CHC_COMPRESS_MAX_CHUNK, al, err);
 }
 
 /* ---------- decompression side ---------- */
@@ -437,12 +507,13 @@ typedef struct chc__decomp_src {
 #define CHC_MAX_EMPTY_FRAMES 64u
 #endif
 
+/* Pass verified if chc__decomp_frame_ready already checked this frame's hash. */
 static int
-chc__decomp_read_frame(chc__decomp_src *s, chc_err *err)
+chc__decomp_read_frame(chc__decomp_src *s, bool verified, chc_err *err)
 {
-    int rc;
     uint64_t lo, hi;
-    rc = chc__read_u64_le(s->raw, &lo, err); if (rc) return rc;
+    int rc = chc__read_u64_le(s->raw, &lo, err);
+    if (rc) return rc;
     rc = chc__read_u64_le(s->raw, &hi, err); if (rc) return rc;
     uint8_t header[CHC__COMP_HEADER_BYTES];
     rc = chc__read_bytes(s->raw, header, CHC__COMP_HEADER_BYTES, err);
@@ -459,18 +530,35 @@ chc__decomp_read_frame(chc__decomp_src *s, chc_err *err)
         return chc__err_set(err, CHC_ERR_PROTOCOL,
             CHC_PHP_COMPAT ? "compressed block size %u is smaller than header, data is likely corrupted"
                            : "compressed frame too short: %u", comp_with_hdr);
-    if (comp_with_hdr > 0x40000000u)
+    if (comp_with_hdr > CHC_MAX_FRAME_SIZE)
         return chc__err_set(err, CHC_ERR_PROTOCOL,
             CHC_PHP_COMPAT ? "compressed block size %u exceeds maximum allowed, data is likely corrupted"
                            : "compressed frame oversized: %u", comp_with_hdr);
-    if (CHC_PHP_COMPAT && orig > 0x40000000u)
+    if (CHC_PHP_COMPAT && orig > CHC_MAX_FRAME_SIZE)
         return chc__err_set(err, CHC_ERR_PROTOCOL,
             "decompressed block size %u exceeds maximum allowed, data is likely corrupted", orig);
-    /* LZ4 API sizes are int; reject dst outside domain before (int)
-     * narrowing in codec adapter. src side bounded by frame cap above */
-    if (method == CHC__COMP_LZ4 && orig > (uint32_t) INT_MAX)
+    /* ClickHouse never writes empty frames. PHP compatibility mode keeps
+     * accepting a bounded run of them, as the previous client did. */
+    if ((!CHC_PHP_COMPAT && !orig) || orig > CHC_MAX_FRAME_SIZE)
         return chc__err_set(err, CHC_ERR_PROTOCOL,
-            "LZ4 original size oversized: %u", orig);
+            "compressed frame original size invalid: %u", orig);
+    int (*decompress)(void *, const void *, size_t, void *, size_t, chc_err *);
+    switch (method) {
+    case CHC__COMP_LZ4:
+        decompress = s->codec ? s->codec->lz4_decompress : NULL;
+        break;
+    case CHC__COMP_ZSTD:
+        decompress = s->codec ? s->codec->zstd_decompress : NULL;
+        break;
+    default:
+        return chc__err_set(err, CHC_ERR_PROTOCOL,
+            CHC_PHP_COMPAT ? "unsupported compression method %u"
+                           : "unknown compression method 0x%02x", method);
+    }
+    if (!decompress)
+        return chc__err_set(err, CHC_ERR_USAGE,
+            "%s frame received but no codec configured",
+            method == CHC__COMP_LZ4 ? "LZ4" : "ZSTD");
     /* No frame decompresses past its codec's best ratio: LZ4 emits at most
      * 255 bytes per input byte, and every ZSTD block spends at least three
      * header bytes on at most 128 KiB. Reject a larger declared size before
@@ -485,23 +573,36 @@ chc__decomp_read_frame(chc__decomp_src *s, chc_err *err)
     }
 
     size_t payload = comp_with_hdr - CHC__COMP_HEADER_BYTES;
-    /* Capture the bytes hashed: header (9B) + payload. */
-    if (CHC__COMP_HEADER_BYTES > s->comp_cap) {
-        uint8_t *nb = chc__realloc(s->al, s->comp_buf, s->comp_cap,
-                                   CHC__COMP_HEADER_BYTES, err);
-        if (!nb) return CHC_ERR_OOM;
-        s->comp_buf = nb; s->comp_cap = CHC__COMP_HEADER_BYTES;
+    const uint8_t *comp;
+    if (CHC__IOLESS(s->raw)) {
+        chc_in *raw = s->raw;
+        if (chc_in_available(raw) < payload)
+            return chc__err_set(err, CHC_WOULD_BLOCK, "incomplete compressed frame");
+        comp = raw->buf + raw->pos - CHC__COMP_HEADER_BYTES;
+        raw->pos += payload;
+        raw->consumed += payload;
+    } else {
+        /* Hash header and payload together. */
+        if (CHC__COMP_HEADER_BYTES > s->comp_cap) {
+            uint8_t *nb = chc__realloc(s->al, s->comp_buf, s->comp_cap,
+                                       CHC__COMP_HEADER_BYTES, err);
+            if (!nb) return CHC_ERR_OOM;
+            s->comp_buf = nb; s->comp_cap = CHC__COMP_HEADER_BYTES;
+        }
+        memcpy(s->comp_buf, header, CHC__COMP_HEADER_BYTES);
+        rc = chc__read_growing(s->raw, &s->comp_buf, &s->comp_cap,
+                               CHC__COMP_HEADER_BYTES, comp_with_hdr, 4u << 20, false, err);
+        if (rc) return rc;
+        comp = s->comp_buf;
     }
-    memcpy(s->comp_buf, header, CHC__COMP_HEADER_BYTES);
-    rc = chc__read_growing(s->raw, &s->comp_buf, &s->comp_cap,
-                           CHC__COMP_HEADER_BYTES, comp_with_hdr, 4u << 20, false, err);
-    if (rc) return rc;
 
-    uint64_t got_lo, got_hi;
-    chc_cityhash128(s->comp_buf, comp_with_hdr, &got_lo, &got_hi);
-    if (got_lo != lo || got_hi != hi)
-        return chc__err_set(err, CHC_ERR_PROTOCOL,
-            CHC_PHP_COMPAT ? "data was corrupted" : "compressed frame hash mismatch");
+    if (!verified) {
+        uint64_t got_lo, got_hi;
+        chc_cityhash128(comp, comp_with_hdr, &got_lo, &got_hi);
+        if (got_lo != lo || got_hi != hi)
+            return chc__err_set(err, CHC_ERR_PROTOCOL,
+                CHC_PHP_COMPAT ? "data was corrupted" : "compressed frame hash mismatch");
+    }
 
     if (orig > s->frame_cap) {
         uint8_t *nb = chc__realloc(s->al, s->frame_buf, s->frame_cap,
@@ -511,30 +612,9 @@ chc__decomp_read_frame(chc__decomp_src *s, chc_err *err)
     }
     uint8_t empty_output = 0;
     void *output = orig ? (void *) s->frame_buf : (void *) &empty_output;
-    switch (method) {
-    case CHC__COMP_LZ4:
-        if (!s->codec || !s->codec->lz4_decompress)
-            return chc__err_set(err, CHC_ERR_USAGE,
-                "LZ4 frame received but no codec configured");
-        rc = s->codec->lz4_decompress(s->codec->ud,
-            s->comp_buf + CHC__COMP_HEADER_BYTES, payload,
-            output, orig, err);
-        if (rc) return rc;
-        break;
-    case CHC__COMP_ZSTD:
-        if (!s->codec || !s->codec->zstd_decompress)
-            return chc__err_set(err, CHC_ERR_USAGE,
-                "ZSTD frame received but no codec configured");
-        rc = s->codec->zstd_decompress(s->codec->ud,
-            s->comp_buf + CHC__COMP_HEADER_BYTES, payload,
-            output, orig, err);
-        if (rc) return rc;
-        break;
-    default:
-        return chc__err_set(err, CHC_ERR_PROTOCOL,
-            CHC_PHP_COMPAT ? "unsupported compression method %u"
-                           : "unknown compression method 0x%02x", method);
-    }
+    rc = decompress(s->codec->ud, comp + CHC__COMP_HEADER_BYTES,
+                    payload, output, orig, err);
+    if (rc) return rc;
     s->frame_pos = 0;
     s->frame_fill = orig;
     if (orig) {
@@ -546,6 +626,27 @@ chc__decomp_read_frame(chc__decomp_src *s, chc_err *err)
     return CHC_OK;
 }
 
+/* Check for a complete frame with a matching hash. A compressed block
+ * has no end marker before the next packet. */
+CHC_MAYBE_UNUSED static bool
+chc__decomp_frame_ready(const chc__decomp_src *s)
+{
+    const chc_in *in = s->raw;
+    size_t avail = in->fill - in->pos;
+    if (avail < 16 + CHC__COMP_HEADER_BYTES) return false;
+    const uint8_t *p = in->buf + in->pos;
+    uint32_t comp_with_hdr;
+    memcpy(&comp_with_hdr, p + 17, sizeof comp_with_hdr);
+    comp_with_hdr = chc__bswap32(comp_with_hdr);
+    if (comp_with_hdr < CHC__COMP_HEADER_BYTES || comp_with_hdr > avail - 16)
+        return false;
+    uint64_t lo, hi, got_lo, got_hi;
+    memcpy(&lo, p, sizeof lo);
+    memcpy(&hi, p + 8, sizeof hi);
+    chc_cityhash128(p + 16, comp_with_hdr, &got_lo, &got_hi);
+    return got_lo == chc__bswap64(lo) && got_hi == chc__bswap64(hi);
+}
+
 static int
 chc__decomp_io_read(void *ud, void *buf, size_t len, size_t *out_n,
                     chc_err *err)
@@ -553,7 +654,7 @@ chc__decomp_io_read(void *ud, void *buf, size_t len, size_t *out_n,
     chc__decomp_src *s = ud;
     if (!len) { *out_n = 0; return CHC_OK; }
     while (s->frame_pos == s->frame_fill) {
-        int rc = chc__decomp_read_frame(s, err);
+        int rc = chc__decomp_read_frame(s, false, err);
         if (rc) { *out_n = 0; return rc; }
     }
     size_t avail = s->frame_fill - s->frame_pos;

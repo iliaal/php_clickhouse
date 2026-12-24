@@ -53,7 +53,9 @@ run_one() {
     [[ $name == sparse ]] && libs+=(-llz4)
     [[ $name == compress_no_sync ]] && libs+=(-llz4)
     [[ $name == compress_no_async ]] && libs+=(-llz4)
+    [[ $name == prepared ]] && libs+=(-llz4 -lzstd)
     [[ $name == openssl_io ]] && libs+=(-lssl -lcrypto -lpthread)
+    [[ $name == c11 ]] && libs+=(-llz4 -lzstd -lssl -lcrypto)
     # async_uring: enable real body when liburing available, else skip stub
     if [[ $name == async_uring && $uring == 1 ]]; then
         defs+=(-DCHC_ASYNC_URING_TEST)
@@ -66,7 +68,9 @@ run_one() {
               -O2 -Wall -Wextra -Wno-unused-parameter -I. \
               "${defs[@]}" "${cflags[@]}" "${ldflags[@]}" "${coverage_flags[@]}" \
               "$src" -o "$bin" "${libs[@]}"; then
-            "$bin" || { echo "(exit $?)"; : > "$logdir/$name.fail"; }
+            # clickhouse-local >= 26.11 locks a shared data dir by default
+            XDG_DATA_HOME=$logdir/$name.data "$bin" \
+                || { echo "(exit $?)"; : > "$logdir/$name.fail"; }
         else
             : > "$logdir/$name.fail"
         fi

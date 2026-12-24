@@ -26,6 +26,8 @@
 /* Macros use C23 features when available, degrading to GNU/builtin equivalent,
  * then to harmless nop, so consumers may build under any -std >= c11 */
 
+/* [[attr]] syntax is C23; GCC reports __has_c_attribute under earlier -std
+ * too, then warns on every use with -Wpedantic */
 #if defined(__has_c_attribute) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
 #  define CHC__HAS_ATTR(x) __has_c_attribute(x)
 #else
@@ -70,7 +72,12 @@
 
 #if CHC__HAS_ATTR(fallthrough)
 #  define CHC_FALLTHROUGH [[fallthrough]]
-#else
+#elif defined(__has_attribute)
+#  if __has_attribute(fallthrough)
+#    define CHC_FALLTHROUGH __attribute__((fallthrough))
+#  endif
+#endif
+#ifndef CHC_FALLTHROUGH
 #  define CHC_FALLTHROUGH
 #endif
 
@@ -179,21 +186,21 @@ void                 chc_in_free(chc_in *in);
 
 typedef enum chc_kind {
     CHC_VOID = 0,
-    CHC_INT8, CHC_INT16, CHC_INT32, CHC_INT64, CHC_INT128, CHC_INT256,
-    CHC_UINT8, CHC_UINT16, CHC_UINT32, CHC_UINT64, CHC_UINT128, CHC_UINT256,
+    CHC_INT8, CHC_INT16, CHC_INT32, CHC_INT64, CHC_INT128, CHC_INT256, CHC_INT512,
+    CHC_UINT8, CHC_UINT16, CHC_UINT32, CHC_UINT64, CHC_UINT128, CHC_UINT256, CHC_UINT512,
     CHC_FLOAT32, CHC_FLOAT64, CHC_BFLOAT16,
     CHC_BOOL,
     CHC_DATE, CHC_DATE32,
     CHC_DATETIME, CHC_DATETIME64,
     CHC_TIME, CHC_TIME64,
     CHC_STRING, CHC_FIXED_STRING,
-    CHC_DECIMAL32, CHC_DECIMAL64, CHC_DECIMAL128, CHC_DECIMAL256,
+    CHC_DECIMAL32, CHC_DECIMAL64, CHC_DECIMAL128, CHC_DECIMAL256, CHC_DECIMAL512,
     CHC_UUID, CHC_IPV4, CHC_IPV6,
     CHC_ENUM8, CHC_ENUM16,
     CHC_NULLABLE, CHC_ARRAY, CHC_TUPLE, CHC_MAP, CHC_NESTED,
     CHC_LOW_CARDINALITY,
     CHC_INTERVAL,
-    CHC_POINT, CHC_RING, CHC_LINE_STRING,
+    CHC_POINT, CHC_RING, CHC_LINE_STRING, CHC_MULTI_POINT,
     CHC_POLYGON, CHC_MULTI_POLYGON, CHC_MULTI_LINE_STRING,
     CHC_VARIANT, CHC_DYNAMIC, CHC_JSON, CHC_OBJECT,
     CHC_AGGREGATE_FUNCTION, CHC_SIMPLE_AGGREGATE_FUNCTION,
@@ -237,11 +244,14 @@ int          chc_type_datetime64_scale(const chc_type *t);
 /* Values arrive as Int64 ticks of unit. */
 chc_interval_unit chc_type_interval_unit(const chc_type *t);
 
-/* QBit(T, N): N (vector dimension). 0 on non-QBit types. The element type
- * (BFloat16/Float32/Float64) is children[0], reached via chc_type_child(t, 0). */
+/* QBit(T, N[, S]): N (vector dimension). 0 on non-QBit types. The element
+ * type (Int8/BFloat16/Float32/Float64) is children[0], reached via chc_type_child(t, 0). */
 size_t       chc_type_qbit_dimension(const chc_type *t);
-/* QBit element width in bits: 16/32/64. 0 on non-QBit types. Equals the
- * number of FixedString bit-plane columns the column decodes into. */
+/* QBit stride S, dimensions per group of bit planes. N when omitted, 0 on
+ * non-QBit types */
+size_t       chc_type_qbit_stride(const chc_type *t);
+/* QBit element width in bits: 8/16/32/64. 0 on non-QBit types. Column decodes
+ * into element_size * (N / S) FixedString bit-plane columns */
 size_t       chc_type_qbit_element_size(const chc_type *t);
 const char  *chc_type_timezone(const chc_type *t, size_t *out_len);
 /* Borrowed spelling; use out_len. PHP compatibility nodes may share storage
@@ -264,12 +274,6 @@ const char  *chc_type_tuple_field_name(const chc_type *t, size_t i,
 
 /* Return an aggregate function name without parameters, or NULL when absent */
 const char  *chc_type_agg_function(const chc_type *t, size_t *out_len);
-
-/* Reproduce the printable type name into buf. Returns the number of bytes
- * that would have been written (snprintf-style); use to size buf on a
- * second pass when the return value >= buf_len. buf may be NULL when
- * buf_len == 0 (length query). */
-size_t       chc_type_format(const chc_type *t, char *buf, size_t buf_len);
 
 /* -------------------------------------------------------------------------- */
 /* Columns                                                                    */
@@ -674,31 +678,70 @@ chc__strdup(const chc_alloc *al, const char *s, size_t n, chc_err *err)
     return p;
 }
 
-/* Copy a quoted identifier body (between the outer quote chars), resolving
- * the two escape forms ClickHouse's lexer accepts: a doubled quote stands
- * for one literal quote (`` `` `` -> `` ` ``, `""` -> `"`), & `\X` keeps X
- * verbatim. n is an upper bound; the resolved length is returned via
- * *out_len. */
+static int
+chc__hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    c |= 0x20;
+    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+/* Decode quoted body as ClickHouse's readQuotedStringWithSQLStyle does:
+ * doubled quote is one quote, `\xHH` is a byte, `\N` is nothing, C escapes
+ * decode, backslash stays before other non-control chars except \ ' " ` / =
+ * Writes to out when non-NULL, returns decoded length, never more than n */
+static size_t
+chc__unescape(const char *s, size_t n, char quote, char *out)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == quote && i + 1 < n && s[i + 1] == quote) {
+            i++;
+        } else if (c == '\\' && i + 1 < n) {
+            c = s[++i];
+            int hi, lo;
+            if (c == 'x' && i + 2 < n && (hi = chc__hex_digit(s[i + 1])) >= 0
+                && (lo = chc__hex_digit(s[i + 2])) >= 0) {
+                c = (char) (hi << 4 | lo);
+                i += 2;
+            } else if (c == 'N') {
+                continue;
+            } else {
+                switch (c) {
+                case 'a': c = '\a'; break;
+                case 'b': c = '\b'; break;
+                case 'e': c = '\x1B'; break;
+                case 'f': c = '\f'; break;
+                case 'n': c = '\n'; break;
+                case 'r': c = '\r'; break;
+                case 't': c = '\t'; break;
+                case 'v': c = '\v'; break;
+                case '0': c = '\0'; break;
+                case '\\': case '\'': case '"': case '`': case '/': case '=': break;
+                default:
+                    if ((unsigned char) c >= 0x20) {
+                        if (out) out[o] = '\\';
+                        o++;
+                    }
+                }
+            }
+        }
+        if (out) out[o] = c;
+        o++;
+    }
+    return o;
+}
+
+/* Copy quoted body (between outer quote chars) with escapes resolved */
 static char *
 chc__strdup_unquote(const chc_alloc *al, const char *s, size_t n, char quote,
                     size_t *out_len, chc_err *err)
 {
-    /* n is an upper bound; escapes shrink it */
-    size_t o = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (s[i] == '\\' && i + 1 < n) { i++; o++; continue; }
-        if (s[i] == quote && i + 1 < n && s[i + 1] == quote) { i++; o++; continue; }
-        o++;
-    }
+    size_t o = chc__unescape(s, n, quote, NULL);
     char *p = chc__alloc(al, o + 1, err);
     if (!p) return NULL;
-    size_t j = 0;
-    for (size_t i = 0; i < n; i++) {
-        char c = s[i];
-        if (c == '\\' && i + 1 < n) { p[j++] = s[++i]; continue; }
-        if (c == quote && i + 1 < n && s[i + 1] == quote) { p[j++] = quote; i++; continue; }
-        p[j++] = c;
-    }
+    chc__unescape(s, n, quote, p);
     p[o] = '\0';
     *out_len = o;
     return p;
@@ -737,6 +780,9 @@ chc_alloc chc_alloc_stdlib(void) {
 #ifndef CHC_MAX_STRING_SIZE
 #define CHC_MAX_STRING_SIZE       (1ULL << 30)
 #endif
+#if CHC_MAX_STRING_SIZE >= SIZE_MAX
+#  error "CHC_MAX_STRING_SIZE must leave room for NUL terminator in size_t"
+#endif
 #ifndef CHC_MAX_PROTOCOL_STRING_SIZE
 #define CHC_MAX_PROTOCOL_STRING_SIZE CHC_MAX_STRING_SIZE
 #endif
@@ -744,7 +790,11 @@ chc_alloc chc_alloc_stdlib(void) {
 #define CHC_MAX_NUM_COLUMNS       1000000ULL
 #endif
 #ifndef CHC_MAX_NUM_ROWS
-#define CHC_MAX_NUM_ROWS          1000000000000ULL
+/* Row counts size arrays, so 32-bit targets stop at SIZE_MAX */
+#define CHC_MAX_NUM_ROWS          (SIZE_MAX < 1000000000000ULL ? SIZE_MAX : 1000000000000ULL)
+#endif
+#if CHC_MAX_NUM_ROWS > SIZE_MAX
+#  error "CHC_MAX_NUM_ROWS must fit size_t"
 #endif
 /* Sparse default rows have no wire bytes. These bound the default rows of one
  * sparse column and the bytes one block's sparse columns expand them to. */
@@ -864,7 +914,7 @@ chc_in_free(chc_in *in)
 
 /* Mark read cursor for rewind. Ioless mode checkpoints at packet boundaries,
  * allowing mid-parse CHC_WOULD_BLOCK to rewind & retry after more bytes arrive */
-CHC_MAYBE_UNUSED static void
+static void
 chc__in_checkpoint(chc_in *in)
 {
     in->mark = in->pos;
@@ -873,7 +923,7 @@ chc__in_checkpoint(chc_in *in)
 /* Restore the cursor to the last checkpoint, un-counting bytes consumed
  * since it (so consumed stays equal to an io-backed read of the same
  * stream). Clears the mark. */
-CHC_MAYBE_UNUSED static int
+static int
 chc__in_rewind(chc_in *in)
 {
     if (in->mark == SIZE_MAX)
@@ -985,11 +1035,17 @@ chc__read_bytes(chc_in *in, void *dst, size_t n, chc_err *err)
 static int
 chc__skip_bytes(chc_in *in, size_t n, chc_err *err)
 {
-    uint8_t sink[256];
     while (n) {
-        size_t take = n < sizeof sink ? n : sizeof sink;
-        int rc = chc__read_bytes(in, sink, take, err);
-        if (rc != CHC_OK) return rc;
+        if (in->pos >= in->fill) {
+            int rc = chc__in_refill(in, err);
+            if (rc == CHC_ERR_EOF)
+                return chc__err_set(err, CHC_ERR_EOF, "short read");
+            if (rc != CHC_OK) return rc;
+        }
+        size_t avail = in->fill - in->pos;
+        size_t take = n < avail ? n : avail;
+        in->pos += take;
+        in->consumed += take;
         n -= take;
     }
     return CHC_OK;
@@ -1162,7 +1218,7 @@ struct chc_type {
         struct { int n; }                              fixed_string;  /* FixedString(N) */
         struct { int precision, scale; }               decimal;       /* Decimal(P, S) */
         struct { int scale; char *tz; size_t tz_len; } temporal;      /* DateTime / DateTime64 / Time64 */
-        struct { size_t dimension; }                   qbit;          /* QBit(T, N): N; element type in children[0] */
+        struct { size_t dimension, stride; }           qbit;          /* QBit(T, N[, S]); element type in children[0] */
         struct { char *func; size_t func_len; }        agg;
         chc_interval_unit                              interval;      /* IntervalNanosecond .. IntervalYear */
         struct {
@@ -1174,7 +1230,7 @@ struct chc_type {
 };
 
 static bool chc__kind_is_decimal(chc_kind k)
-{ return k == CHC_DECIMAL32 || k == CHC_DECIMAL64 || k == CHC_DECIMAL128 || k == CHC_DECIMAL256; }
+{ return k >= CHC_DECIMAL32 && k <= CHC_DECIMAL512; }
 static bool chc__kind_is_enum(chc_kind k)
 { return k == CHC_ENUM8 || k == CHC_ENUM16; }
 static bool chc__kind_has_tz(chc_kind k)
@@ -1218,7 +1274,8 @@ int              chc_type_decimal_scale(const chc_type *t)      { return (t && c
 int              chc_type_datetime64_scale(const chc_type *t)   { return (t && (t->kind == CHC_DATETIME64 || t->kind == CHC_TIME64)) ? t->temporal.scale : 0; }
 chc_interval_unit chc_type_interval_unit(const chc_type *t)     { return (t && t->kind == CHC_INTERVAL) ? t->interval : CHC_INTERVAL_NONE; }
 size_t           chc_type_qbit_dimension(const chc_type *t)     { return (t && t->kind == CHC_QBIT) ? t->qbit.dimension : 0; }
-size_t           chc_type_qbit_element_size(const chc_type *t)  { return (t && t->kind == CHC_QBIT && t->n_children == 1) ? chc_type_elem_size(t->children[0]) * 8 : 0; }
+size_t           chc_type_qbit_stride(const chc_type *t)        { return (t && t->kind == CHC_QBIT) ? t->qbit.stride : 0; }
+size_t           chc_type_qbit_element_size(const chc_type *t)  { return (t && t->kind == CHC_QBIT) ? chc_type_elem_size(t->children[0]) * 8 : 0; }
 const char      *chc_type_name(const chc_type *t, size_t *out_len) {
     if (out_len) *out_len = t ? t->name_len : 0;
     return t ? t->name : NULL;
@@ -1278,25 +1335,22 @@ chc_type_agg_function(const chc_type *t, size_t *out_len)
     return has ? t->agg.func : NULL;
 }
 
+static const int chc__decimal_max_precision[] = { 9, 18, 38, 76, 153 };
+_Static_assert(sizeof chc__decimal_max_precision / sizeof *chc__decimal_max_precision
+               == CHC_DECIMAL512 - CHC_DECIMAL32 + 1, "decimal precision table size");
+
 int
 chc_type_decimal_precision(const chc_type *t)
 {
     if (!t || !chc__kind_is_decimal(t->kind)) return 0;
     if (t->decimal.precision) return t->decimal.precision;
-    switch (t->kind) {
-    case CHC_DECIMAL32:  return 9;
-    case CHC_DECIMAL64:  return 18;
-    case CHC_DECIMAL128: return 38;
-    case CHC_DECIMAL256: return 76;
-    default: CHC_UNREACHABLE();
-    }
+    return chc__decimal_max_precision[t->kind - CHC_DECIMAL32];
 }
 
 /* -------- type parser ---------- */
 
 /* Tokens & lexer for printable ClickHouse type names. The parser is
- * recursive on '(' / ')' / ','; single-quoted parameter strings carry no
- * escapes. */
+ * recursive on '(' / ')' / ',' */
 typedef enum {
     CHC__TOK_EOS = 0, CHC__TOK_NAME, CHC__TOK_NUMBER, CHC__TOK_STRING,
     CHC__TOK_LPAREN, CHC__TOK_RPAREN, CHC__TOK_COMMA, CHC__TOK_EQ,
@@ -1307,9 +1361,8 @@ typedef struct {
     chc__tok_kind kind;
     const char   *start;
     size_t        len;
-    /* For CHC__TOK_NAME: 0 = bare identifier; '`' or '"' = quoted, & start/len
-     * span the body between the outer quotes (still raw -- doubled-quote &
-     * backslash escapes are resolved when copied out). */
+    /* 0 for bare identifier, else quote char; start/len span raw body
+     * between outer quotes, escapes resolved by chc__strdup_unquote */
     char          quote;
 } chc__tok;
 
@@ -1319,6 +1372,21 @@ typedef struct {
     bool        has_peek;
     chc__type_spelling *spelling;
 } chc__lex;
+
+/* Advance to closing quote q, skipping doubled quotes & backslash escapes */
+static bool
+chc__scan_quoted(chc__lex *lx, char q)
+{
+    while (lx->cur < lx->end) {
+        char d = *lx->cur;
+        if (d == '\\' || (d == q && lx->cur + 1 < lx->end && lx->cur[1] == q))
+            lx->cur++;
+        else if (d == q)
+            return true;
+        if (lx->cur < lx->end) lx->cur++;
+    }
+    return false;
+}
 
 static chc__tok
 chc__next_tok(chc__lex *lx)
@@ -1331,44 +1399,13 @@ chc__next_tok(chc__lex *lx)
         if (c == ')') { lx->cur++; return (chc__tok){CHC__TOK_RPAREN, st, 1, 0}; }
         if (c == ',') { lx->cur++; return (chc__tok){CHC__TOK_COMMA, st, 1, 0}; }
         if (c == '=') { lx->cur++; return (chc__tok){CHC__TOK_EQ, st, 1, 0}; }
-        if (c == '\'') {
-            /* single-quoted string; type names carry no escapes, so accept
-             * anything up to the next quote. */
+        if (c == '\'' || c == '`' || c == '"') {
             lx->cur++;
             const char *body = lx->cur;
-            while (lx->cur < lx->end && *lx->cur != '\'') lx->cur++;
-            if (lx->cur >= lx->end) return (chc__tok){CHC__TOK_INVALID, st, 0, 0};
-            size_t blen = (size_t) (lx->cur - body);
-            lx->cur++;                                     /* eat closing ' */
-            return (chc__tok){CHC__TOK_STRING, body, blen, 0};
-        }
-        if (c == '`' || c == '"') {
-            /* Quoted identifier: doubled quote (`` `` `` or `""`) &
-             * backslash-escapes are skipped during scanning, resolved at
-             * copy time -- same rule as the ClickHouse SQL lexer. */
-            char q = c;
-            lx->cur++;
-            const char *body = lx->cur;
-            while (lx->cur < lx->end) {
-                char d = *lx->cur;
-                if (d == '\\') {
-                    lx->cur++;
-                    if (lx->cur < lx->end) lx->cur++;
-                    continue;
-                }
-                if (d == q) {
-                    if (lx->cur + 1 < lx->end && lx->cur[1] == q) {
-                        lx->cur += 2;
-                        continue;
-                    }
-                    break;
-                }
-                lx->cur++;
-            }
-            if (lx->cur >= lx->end) return (chc__tok){CHC__TOK_INVALID, st, 0, 0};
+            if (!chc__scan_quoted(lx, c)) return (chc__tok){CHC__TOK_INVALID, st, 0, 0};
             size_t blen = (size_t) (lx->cur - body);
             lx->cur++;                                     /* eat closing quote */
-            return (chc__tok){CHC__TOK_NAME, body, blen, q};
+            return (chc__tok){c == '\'' ? CHC__TOK_STRING : CHC__TOK_NAME, body, blen, c};
         }
         if (isalpha((unsigned char) c) || c == '_') {
             while (lx->cur < lx->end) {
@@ -1432,65 +1469,69 @@ static const char chc__name_blob[] =
     "ervalNanosecondMultiLineStringIntervalQuarterLowCardinalityInter"
     "valSecondIntervalMinuteIntervalMonthMultiPolygonIntervalHourInte"
     "rvalWeekIntervalYearFixedStringIntervalDayDateTime64Decimal128De"
-    "cimal256Decimal32Decimal64BFloat16NullableUInt128UInt256Float32F"
-    "loat64NothingVariantDynamicUInt16UInt32UInt64Date32Enum16NestedO"
-    "bjectUInt8Enum8ArrayTuplePointBoolUUIDIPv4IPv6VoidRingJSONQBitMa"
-    "p";
+    "cimal256Decimal512MultiPointDecimal32Decimal64BFloat16NullableUI"
+    "nt128UInt256UInt512Float32Float64NothingVariantDynamicUInt16UInt"
+    "32UInt64Date32Enum16NestedObjectUInt8Enum8ArrayTupleBoolUUIDIPv4"
+    "IPv6VoidRingJSONQBitMap";
 static const struct chc__name_row chc__name_rows[] = {
-    {390,  4, CHC_INT8, CHC_INTERVAL_NONE},
-    {348,  5, CHC_INT16, CHC_INTERVAL_NONE},
-    {354,  5, CHC_INT32, CHC_INTERVAL_NONE},
-    {360,  5, CHC_INT64, CHC_INTERVAL_NONE},
-    {299,  6, CHC_INT128, CHC_INTERVAL_NONE},
-    {306,  6, CHC_INT256, CHC_INTERVAL_NONE},
-    {389,  5, CHC_UINT8, CHC_INTERVAL_NONE},
-    {347,  6, CHC_UINT16, CHC_INTERVAL_NONE},
-    {353,  6, CHC_UINT32, CHC_INTERVAL_NONE},
-    {359,  6, CHC_UINT64, CHC_INTERVAL_NONE},
-    {298,  7, CHC_UINT128, CHC_INTERVAL_NONE},
-    {305,  7, CHC_UINT256, CHC_INTERVAL_NONE},
-    {312,  7, CHC_FLOAT32, CHC_INTERVAL_NONE},
-    {319,  7, CHC_FLOAT64, CHC_INTERVAL_NONE},
-    {282,  8, CHC_BFLOAT16, CHC_INTERVAL_NONE},
-    {414,  4, CHC_BOOL, CHC_INTERVAL_NONE},
+    {417,  4, CHC_INT8, CHC_INTERVAL_NONE},
+    {375,  5, CHC_INT16, CHC_INTERVAL_NONE},
+    {381,  5, CHC_INT32, CHC_INTERVAL_NONE},
+    {387,  5, CHC_INT64, CHC_INTERVAL_NONE},
+    {319,  6, CHC_INT128, CHC_INTERVAL_NONE},
+    {326,  6, CHC_INT256, CHC_INTERVAL_NONE},
+    {333,  6, CHC_INT512, CHC_INTERVAL_NONE},
+    {416,  5, CHC_UINT8, CHC_INTERVAL_NONE},
+    {374,  6, CHC_UINT16, CHC_INTERVAL_NONE},
+    {380,  6, CHC_UINT32, CHC_INTERVAL_NONE},
+    {386,  6, CHC_UINT64, CHC_INTERVAL_NONE},
+    {318,  7, CHC_UINT128, CHC_INTERVAL_NONE},
+    {325,  7, CHC_UINT256, CHC_INTERVAL_NONE},
+    {332,  7, CHC_UINT512, CHC_INTERVAL_NONE},
+    {339,  7, CHC_FLOAT32, CHC_INTERVAL_NONE},
+    {346,  7, CHC_FLOAT64, CHC_INTERVAL_NONE},
+    {302,  8, CHC_BFLOAT16, CHC_INTERVAL_NONE},
+    {436,  4, CHC_BOOL, CHC_INTERVAL_NONE},
     { 88,  6, CHC_STRING, CHC_INTERVAL_NONE},
     {212, 11, CHC_FIXED_STRING, CHC_INTERVAL_NONE},
     {234,  4, CHC_DATE, CHC_INTERVAL_NONE},
-    {365,  6, CHC_DATE32, CHC_INTERVAL_NONE},
+    {392,  6, CHC_DATE32, CHC_INTERVAL_NONE},
     {234,  8, CHC_DATETIME, CHC_INTERVAL_NONE},
     {234, 10, CHC_DATETIME64, CHC_INTERVAL_NONE},
     {238,  4, CHC_TIME, CHC_INTERVAL_NONE},
     {238,  6, CHC_TIME64, CHC_INTERVAL_NONE},
-    {418,  4, CHC_UUID, CHC_INTERVAL_NONE},
-    {422,  4, CHC_IPV4, CHC_INTERVAL_NONE},
-    {426,  4, CHC_IPV6, CHC_INTERVAL_NONE},
-    {394,  5, CHC_ENUM8, CHC_INTERVAL_NONE},
-    {371,  6, CHC_ENUM16, CHC_INTERVAL_NONE},
-    {264,  9, CHC_DECIMAL32, CHC_INTERVAL_NONE},
-    {273,  9, CHC_DECIMAL64, CHC_INTERVAL_NONE},
+    {440,  4, CHC_UUID, CHC_INTERVAL_NONE},
+    {444,  4, CHC_IPV4, CHC_INTERVAL_NONE},
+    {448,  4, CHC_IPV6, CHC_INTERVAL_NONE},
+    {421,  5, CHC_ENUM8, CHC_INTERVAL_NONE},
+    {398,  6, CHC_ENUM16, CHC_INTERVAL_NONE},
+    {284,  9, CHC_DECIMAL32, CHC_INTERVAL_NONE},
+    {293,  9, CHC_DECIMAL64, CHC_INTERVAL_NONE},
     {244, 10, CHC_DECIMAL128, CHC_INTERVAL_NONE},
     {254, 10, CHC_DECIMAL256, CHC_INTERVAL_NONE},
-    {290,  8, CHC_NULLABLE, CHC_INTERVAL_NONE},
-    {399,  5, CHC_ARRAY, CHC_INTERVAL_NONE},
-    {404,  5, CHC_TUPLE, CHC_INTERVAL_NONE},
-    {446,  3, CHC_MAP, CHC_INTERVAL_NONE},
-    {377,  6, CHC_NESTED, CHC_INTERVAL_NONE},
+    {264, 10, CHC_DECIMAL512, CHC_INTERVAL_NONE},
+    {310,  8, CHC_NULLABLE, CHC_INTERVAL_NONE},
+    {426,  5, CHC_ARRAY, CHC_INTERVAL_NONE},
+    {431,  5, CHC_TUPLE, CHC_INTERVAL_NONE},
+    {468,  3, CHC_MAP, CHC_INTERVAL_NONE},
+    {404,  6, CHC_NESTED, CHC_INTERVAL_NONE},
     {109, 14, CHC_LOW_CARDINALITY, CHC_INTERVAL_NONE},
-    {326,  7, CHC_NOTHING, CHC_INTERVAL_NONE},
-    {430,  4, CHC_VOID, CHC_INTERVAL_NONE},
-    {409,  5, CHC_POINT, CHC_INTERVAL_NONE},
-    {434,  4, CHC_RING, CHC_INTERVAL_NONE},
+    {353,  7, CHC_NOTHING, CHC_INTERVAL_NONE},
+    {452,  4, CHC_VOID, CHC_INTERVAL_NONE},
+    {279,  5, CHC_POINT, CHC_INTERVAL_NONE},
+    {456,  4, CHC_RING, CHC_INTERVAL_NONE},
     {169,  7, CHC_POLYGON, CHC_INTERVAL_NONE},
     {164, 12, CHC_MULTI_POLYGON, CHC_INTERVAL_NONE},
     { 84, 10, CHC_LINE_STRING, CHC_INTERVAL_NONE},
     { 79, 15, CHC_MULTI_LINE_STRING, CHC_INTERVAL_NONE},
+    {274, 10, CHC_MULTI_POINT, CHC_INTERVAL_NONE},
     {  0, 23, CHC_SIMPLE_AGGREGATE_FUNCTION, CHC_INTERVAL_NONE},
     {  6, 17, CHC_AGGREGATE_FUNCTION, CHC_INTERVAL_NONE},
-    {333,  7, CHC_VARIANT, CHC_INTERVAL_NONE},
-    {340,  7, CHC_DYNAMIC, CHC_INTERVAL_NONE},
-    {438,  4, CHC_JSON, CHC_INTERVAL_NONE},
-    {383,  6, CHC_OBJECT, CHC_INTERVAL_NONE},
-    {442,  4, CHC_QBIT, CHC_INTERVAL_NONE},
+    {360,  7, CHC_VARIANT, CHC_INTERVAL_NONE},
+    {367,  7, CHC_DYNAMIC, CHC_INTERVAL_NONE},
+    {460,  4, CHC_JSON, CHC_INTERVAL_NONE},
+    {410,  6, CHC_OBJECT, CHC_INTERVAL_NONE},
+    {464,  4, CHC_QBIT, CHC_INTERVAL_NONE},
     { 61, 18, CHC_INTERVAL, CHC_INTERVAL_NANOSECOND},
     { 23, 19, CHC_INTERVAL, CHC_INTERVAL_MICROSECOND},
     { 42, 19, CHC_INTERVAL, CHC_INTERVAL_MILLISECOND},
@@ -1504,17 +1545,18 @@ static const struct chc__name_row chc__name_rows[] = {
     {200, 12, CHC_INTERVAL, CHC_INTERVAL_YEAR},
 };
 static const uint8_t chc__name_slot[CHC__NAME_TABLE_M] = {
-    [  2] = 43, [  6] = 36, [  9] = 60, [ 27] =  7, [ 29] = 40, [ 36] = 53,
-    [ 39] = 41, [ 42] = 65, [ 45] = 34, [ 51] = 28, [ 52] = 46, [ 59] = 16,
-    [ 67] = 18, [ 68] = 29, [ 71] =  2, [ 72] = 61, [ 73] = 25, [ 80] = 49,
-    [ 81] = 22, [ 85] = 45, [ 86] = 64, [ 97] = 31, [ 98] = 35, [107] = 24,
-    [109] = 39, [111] = 54, [112] = 55, [113] =  4, [118] =  9, [123] = 57,
-    [126] = 47, [127] = 11, [129] = 21, [133] = 59, [134] = 19, [137] = 58,
-    [138] = 17, [139] = 20, [141] = 27, [142] = 42, [151] = 63, [153] = 23,
-    [154] = 13, [159] =  1, [160] = 15, [168] = 50, [170] = 33, [173] = 48,
-    [174] = 37, [175] = 30, [176] = 62, [180] = 52, [192] = 14, [202] =  5,
-    [204] =  6, [205] = 38, [206] =  3, [215] = 44, [223] = 12, [226] =  8,
-    [238] = 10, [240] = 56, [247] = 26, [251] = 51, [252] = 32,
+    [  2] = 46, [  6] = 39, [  9] = 64, [ 27] =  8, [ 29] = 43, [ 36] = 57,
+    [ 39] = 44, [ 42] = 69, [ 45] = 37, [ 51] = 30, [ 52] = 49, [ 59] = 18,
+    [ 67] = 20, [ 68] = 31, [ 71] =  2, [ 72] = 65, [ 73] = 27, [ 80] = 53,
+    [ 81] = 24, [ 85] = 48, [ 86] = 68, [ 97] = 33, [ 98] = 38, [107] = 26,
+    [109] = 42, [110] = 51, [111] = 58, [112] = 59, [113] =  4, [115] = 14,
+    [118] = 10, [122] =  7, [123] = 61, [126] = 50, [127] = 12, [129] = 23,
+    [133] = 63, [134] = 21, [137] = 62, [138] = 19, [139] = 22, [141] = 29,
+    [142] = 45, [151] = 67, [153] = 25, [154] = 15, [159] =  1, [160] = 17,
+    [168] = 54, [170] = 35, [172] = 36, [173] = 52, [174] = 40, [175] = 32,
+    [176] = 66, [180] = 56, [192] = 16, [202] =  5, [204] =  6, [205] = 41,
+    [206] =  3, [215] = 47, [223] = 13, [226] =  9, [238] = 11, [240] = 60,
+    [247] = 28, [251] = 55, [252] = 34,
 };
 /* AUTO-GENERATED-NAME-TABLE-END */
 
@@ -1542,8 +1584,7 @@ chc__skip_params(chc__lex *lx)
     while (lx->cur < lx->end) {
         char c = *lx->cur++;
         if (c == '\'' || c == '`' || c == '"') {
-            while (lx->cur < lx->end && *lx->cur != c) lx->cur++;
-            if (lx->cur == lx->end) return false;
+            if (!chc__scan_quoted(lx, c)) return false;
             lx->cur++;
         } else if (c == '(')
             depth++;
@@ -1584,7 +1625,7 @@ chc__type_push_enum(const chc_alloc *al, chc_type *parent,
                     const char *name, size_t name_len, int64_t value,
                     chc_err *err)
 {
-    char *nm = chc__strdup(al, name, name_len, err);
+    char *nm = chc__strdup_unquote(al, name, name_len, '\'', &name_len, err);
     if (!nm) return CHC_ERR_OOM;
     size_t n = parent->enum_.n;
     void *arr = chc__realloc(al, parent->enum_.items,
@@ -1791,7 +1832,8 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
             int64_t prec, scale;
             if (!chc__atoi64(np.start, np.len, &prec)
                 || !chc__atoi64(ns.start, ns.len, &scale)
-                || prec < 1 || prec > 76 || scale < 0 || scale > prec) {
+                || prec < 1 || prec > chc__decimal_max_precision[CHC_DECIMAL512 - CHC_DECIMAL32]
+                || scale < 0 || scale > prec) {
                 chc_type_destroy(t, al);
                 return chc__err_set(err, CHC_ERR_TYPE,
                     "Decimal: precision or scale out of range: %.*s, %.*s",
@@ -1799,12 +1841,10 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
             }
             t->decimal.precision = (int) prec;
             t->decimal.scale = (int) scale;
-            if      (prec <=  9) t->kind = CHC_DECIMAL32;
-            else if (prec <= 18) t->kind = CHC_DECIMAL64;
-            else if (prec <= 38) t->kind = CHC_DECIMAL128;
-            else                 t->kind = CHC_DECIMAL256;
-        } else if (t->kind == CHC_DECIMAL32 || t->kind == CHC_DECIMAL64
-                || t->kind == CHC_DECIMAL128 || t->kind == CHC_DECIMAL256) {
+            size_t width_index = 0;
+            while (prec > chc__decimal_max_precision[width_index]) width_index++;
+            t->kind = (chc_kind) (CHC_DECIMAL32 + width_index);
+        } else if (chc__kind_is_decimal(t->kind)) {
             chc__tok num = chc__eat_tok(lx);
             if (num.kind != CHC__TOK_NUMBER) {
                 chc_type_destroy(t, al);
@@ -1819,8 +1859,9 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
                     (int) num.len, num.start);
             }
             t->decimal.scale = (int) scale;
-        } else if (t->kind == CHC_DATETIME64 || t->kind == CHC_TIME64) {
-            if (chc__peek_tok(lx).kind != CHC__TOK_RPAREN) {
+        } else if (chc__kind_has_tz(t->kind)) {
+            bool scaled = t->kind != CHC_DATETIME;
+            if (scaled && chc__peek_tok(lx).kind != CHC__TOK_RPAREN) {
                 chc__tok num = chc__eat_tok(lx);
                 if (num.kind != CHC__TOK_NUMBER) {
                     chc_type_destroy(t, al);
@@ -1836,26 +1877,18 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
                 }
                 t->temporal.scale = (int) scale;
             }
-            if (chc__peek_tok(lx).kind == CHC__TOK_COMMA) {
-                chc__eat_tok(lx);
+            if (!scaled || chc__peek_tok(lx).kind == CHC__TOK_COMMA) {
+                if (scaled) chc__eat_tok(lx);
                 chc__tok s = chc__eat_tok(lx);
                 if (s.kind != CHC__TOK_STRING) {
                     chc_type_destroy(t, al);
-                    return chc__err_set(err, CHC_ERR_TYPE, "DateTime64: expected tz");
+                    return chc__err_set(err, CHC_ERR_TYPE, "%s: expected tz",
+                                        scaled ? "DateTime64" : "DateTime");
                 }
-                t->temporal.tz = chc__strdup(al, s.start, s.len, err);
+                t->temporal.tz = chc__strdup_unquote(al, s.start, s.len, s.quote,
+                                                     &t->temporal.tz_len, err);
                 if (!t->temporal.tz) { chc_type_destroy(t, al); return CHC_ERR_OOM; }
-                t->temporal.tz_len = s.len;
             }
-        } else if (t->kind == CHC_DATETIME) {
-            chc__tok s = chc__eat_tok(lx);
-            if (s.kind != CHC__TOK_STRING) {
-                chc_type_destroy(t, al);
-                return chc__err_set(err, CHC_ERR_TYPE, "DateTime: expected tz");
-            }
-            t->temporal.tz = chc__strdup(al, s.start, s.len, err);
-            if (!t->temporal.tz) { chc_type_destroy(t, al); return CHC_ERR_OOM; }
-            t->temporal.tz_len = s.len;
         } else if (t->kind == CHC_JSON) {
             /* JSON options affect server storage but not JSON sent as strings */
             if (!chc__skip_params(lx)) {
@@ -1875,18 +1908,20 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
                 return chc__err_set(err, CHC_ERR_TYPE, "Object: expected name");
             }
         } else if (t->kind == CHC_QBIT) {
-            /* QBit(ElementType, N): element float type then positive dimension.
-             * Wire form is Tuple(FixedString(ceil(N/8)) x element_size); keep
-             * the element type as the sole child & stash N for the decoder. */
+            /* QBit(ElementType, N[, S]): element Int8 or float type, positive
+             * dimension, optional stride. Wire form is
+             * Tuple(FixedString(ceil(S/8)) x element_size x N/S); keep element
+             * type as sole child & stash N, S for decoder */
             chc_type *elem = NULL;
             int rc = chc__parse_type(lx, al, whole_start, whole_end, depth + 1, &elem, err);
             if (rc != CHC_OK) { chc_type_destroy(t, al); return rc; }
             rc = chc__type_push_child(al, t, elem, err);
             if (rc != CHC_OK) { chc_type_destroy(elem, al); chc_type_destroy(t, al); return rc; }
-            if (elem->kind != CHC_BFLOAT16 && elem->kind != CHC_FLOAT32 && elem->kind != CHC_FLOAT64) {
+            if (elem->kind != CHC_INT8 && elem->kind != CHC_BFLOAT16
+                && elem->kind != CHC_FLOAT32 && elem->kind != CHC_FLOAT64) {
                 chc_type_destroy(t, al);
                 return chc__err_set(err, CHC_ERR_TYPE,
-                    "QBit: element type must be BFloat16, Float32, or Float64");
+                    "QBit: element type must be Int8, BFloat16, Float32, or Float64");
             }
             chc__tok cm = chc__eat_tok(lx);
             if (cm.kind != CHC__TOK_COMMA) {
@@ -1908,6 +1943,22 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
                     (int) num.len, num.start);
             }
             t->qbit.dimension = (size_t) n;
+            t->qbit.stride = (size_t) n;
+            if (chc__peek_tok(lx).kind == CHC__TOK_COMMA) {
+                chc__eat_tok(lx);
+                chc__tok st = chc__eat_tok(lx);
+                int64_t s;
+                /* Same rules as DataTypeQBit, including 1024 group cap */
+                if (st.kind != CHC__TOK_NUMBER || !chc__atoi64(st.start, st.len, &s)
+                    || s <= 0 || s > n || n % s != 0
+                    || (s != n && (s % 8 != 0 || n / s > 1024))) {
+                    chc_type_destroy(t, al);
+                    return chc__err_set(err, CHC_ERR_TYPE,
+                        "QBit: stride out of range: %.*s",
+                        (int) st.len, st.start);
+                }
+                t->qbit.stride = (size_t) s;
+            }
         } else if (chc__kind_is_agg(t->kind)) {
             /* ClickHouse may include a version before an aggregate function name */
             if (chc__peek_tok(lx).kind == CHC__TOK_NUMBER) {
@@ -1948,12 +1999,6 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
                     chc_type_destroy(t, al);
                     return rc;
                 }
-            }
-            if (!t->n_children) {
-                chc_type_destroy(t, al);
-                return chc__err_set(err, CHC_ERR_TYPE,
-                    "%.*s: %.*s has no argument type",
-                    (int) head.len, head.start, (int) fn.len, fn.start);
             }
         } else {
             /* Tuple and Nested fields may have names before their types */
@@ -2048,6 +2093,21 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
     if (t->kind == CHC_DECIMAL128 && head.len == 7
         && memcmp(head.start, "Decimal", 7) == 0 && t->n_children == 0) {
         /* Treat Decimal without parameters as Decimal128 */
+    }
+
+    /* Readers & writers index children directly. PHP compatibility mode
+     * leaves this to chc__php_factory_type, which reports its own errors. */
+    size_t arity = t->kind == CHC_MAP ? 2
+                 : (t->kind == CHC_NULLABLE || t->kind == CHC_LOW_CARDINALITY
+                    || t->kind == CHC_ARRAY || t->kind == CHC_QBIT) ? 1 : 0;
+    if (!CHC_PHP_COMPAT
+        && (arity ? t->n_children != arity
+                  : t->kind == CHC_AGGREGATE_FUNCTION ? !t->agg.func
+                  : !t->n_children && (t->kind == CHC_NESTED
+                                       || t->kind == CHC_SIMPLE_AGGREGATE_FUNCTION))) {
+        chc_type_destroy(t, al);
+        return chc__err_set(err, CHC_ERR_TYPE, "%.*s: wrong number of argument types",
+                            (int) head.len, head.start);
     }
 
     size_t stored_len = canonical_name ? strlen(canonical_name)
@@ -2216,21 +2276,6 @@ chc_type_parse(const char *name, size_t name_len,
     return CHC_OK;
 }
 
-size_t
-chc_type_format(const chc_type *t, char *buf, size_t buf_len)
-{
-    if (!t) return 0;
-    if (t->name && t->name_len) {
-        if (buf && buf_len) {
-            size_t take = t->name_len < buf_len - 1 ? t->name_len : buf_len - 1;
-            memcpy(buf, t->name, take);
-            buf[take] = '\0';
-        }
-        return t->name_len;
-    }
-    return 0;
-}
-
 /* -------- column internals ---------- */
 /* Public API defines struct chc_column */
 
@@ -2379,6 +2424,7 @@ chc_type_elem_size(const chc_type *t)
     case CHC_INT128: case CHC_UINT128: case CHC_DECIMAL128:
     case CHC_UUID: case CHC_IPV6:                                   return 16;
     case CHC_INT256: case CHC_UINT256: case CHC_DECIMAL256:         return 32;
+    case CHC_INT512: case CHC_UINT512: case CHC_DECIMAL512:         return 64;
     case CHC_ENUM8:                                                 return 1;
     case CHC_FIXED_STRING:                                          return (size_t) t->fixed_string.n;
     default: return 0;
@@ -2550,7 +2596,8 @@ chc__geo_alias(const chc_type *t)
     switch (t->kind) {
     case CHC_POINT:             return &chc__geo_point;
     case CHC_RING:
-    case CHC_LINE_STRING:       return &chc__geo_ring;
+    case CHC_LINE_STRING:
+    case CHC_MULTI_POINT:       return &chc__geo_ring;
     case CHC_POLYGON:
     case CHC_MULTI_LINE_STRING: return &chc__geo_polygon;
     case CHC_MULTI_POLYGON:     return &chc__geo_multi_polygon;
@@ -2563,7 +2610,7 @@ chc__geo_alias(const chc_type *t)
 static const chc_type *
 chc__serial_type(const chc_type *t)
 {
-    while (t->kind == CHC_SIMPLE_AGGREGATE_FUNCTION && t->n_children)
+    while (t->kind == CHC_SIMPLE_AGGREGATE_FUNCTION)
         t = t->children[0];
     return chc__geo_alias(t);
 }
@@ -2768,8 +2815,6 @@ chc__col_read(chc_in *in, const chc_type *t,
         return chc__col_read_string(in, n_rows, out, err);
 
     case CHC_NULLABLE: {
-        if (t->n_children != 1)
-            return chc__err_set(err, CHC_ERR_TYPE, "Nullable expects 1 child");
         chc_column *c = chc__calloc(al, sizeof *c, err);
         if (!c) return CHC_ERR_OOM;
         c->layout = CHC_COL_NULLABLE;
@@ -2789,12 +2834,6 @@ chc__col_read(chc_in *in, const chc_type *t,
     case CHC_ARRAY:
     case CHC_NESTED:
     case CHC_MAP: {
-        if (t->kind == CHC_ARRAY && t->n_children != 1)
-            return chc__err_set(err, CHC_ERR_TYPE, "Array expects 1 child");
-        if (t->kind == CHC_MAP && t->n_children != 2)
-            return chc__err_set(err, CHC_ERR_TYPE, "Map expects 2 children");
-        if (t->kind == CHC_NESTED && !t->n_children)
-            return chc__err_set(err, CHC_ERR_TYPE, "Nested has no fields");
         chc_column *c = chc__calloc(al, sizeof *c, err);
         if (!c) return CHC_ERR_OOM;
         c->layout = CHC_COL_ARRAY;
@@ -2845,20 +2884,19 @@ chc__col_read(chc_in *in, const chc_type *t,
         return chc__col_read_tuple(in, t, n_rows, NULL, NULL, out, err);
 
     case CHC_QBIT: {
-        /* Wire form is Tuple(FixedString(ceil(N/8)) x element_size): one
-         * bit-plane column per element bit, MSB plane first. */
-        size_t bits = chc_type_qbit_element_size(t);
-        if (!bits || t->n_children != 1)
-            return chc__err_set(err, CHC_ERR_TYPE, "QBit: invalid element type");
-        size_t bytes_per_plane = (t->qbit.dimension + 7) / 8;
+        /* Wire form is Tuple(FixedString(ceil(S/8)) x element_size x N/S):
+         * per stride group, one bit-plane column per element bit, MSB first */
+        size_t planes = chc_type_qbit_element_size(t)
+                      * (t->qbit.dimension / t->qbit.stride);
+        size_t bytes_per_plane = (t->qbit.stride + 7) / 8;
         chc_column *c = chc__calloc(al, sizeof *c, err);
         if (!c) return CHC_ERR_OOM;
         c->layout = CHC_COL_TUPLE;
         c->n_rows = n_rows;
-        c->tuple.children = chc__calloc(al, bits * sizeof *c->tuple.children, err);
+        c->tuple.children = chc__calloc(al, planes * sizeof *c->tuple.children, err);
         if (!c->tuple.children) { chc__column_destroy(c, al); return CHC_ERR_OOM; }
-        c->tuple.arity = bits;
-        for (size_t i = 0; i < bits; i++) {
+        c->tuple.arity = planes;
+        for (size_t i = 0; i < planes; i++) {
             int rc = chc__col_read_fixed(in, bytes_per_plane, n_rows,
                                          &c->tuple.children[i], err);
             if (rc != CHC_OK) { chc__column_destroy(c, al); return rc; }
@@ -2868,8 +2906,6 @@ chc__col_read(chc_in *in, const chc_type *t,
     }
 
     case CHC_LOW_CARDINALITY: {
-        if (t->n_children != 1)
-            return chc__err_set(err, CHC_ERR_TYPE, "LowCardinality expects 1 child");
         const chc_type *inner = t->children[0];
         const chc_type *dict_type = inner;
         bool nullable_wrap = false;
@@ -2982,13 +3018,12 @@ chc__col_read(chc_in *in, const chc_type *t,
 
     case CHC_SIMPLE_AGGREGATE_FUNCTION:
         /* ClickHouse stores values using this function's first argument type */
-        if (t->n_children < 1)
-            return chc__err_set(err, CHC_ERR_TYPE, "SimpleAggregateFunction has no inner type");
         return chc__col_read(in, t->children[0], n_rows, out, err);
 
     case CHC_POINT:
     case CHC_RING:
     case CHC_LINE_STRING:
+    case CHC_MULTI_POINT:
     case CHC_POLYGON:
     case CHC_MULTI_LINE_STRING:
     case CHC_MULTI_POLYGON:
@@ -3165,15 +3200,15 @@ const chc_type   *chc_block_column_type(const chc_block *b, size_t i)
 const chc_column *chc_block_column(const chc_block *b, size_t i)
     { return (b && i < b->n_columns) ? b->columns[i] : NULL; }
 bool              chc_block_is_overflows(const chc_block *b) { return b ? b->is_overflows : false; }
-int32_t           chc_block_bucket_num(const chc_block *b)   { return b ? b->bucket_num : 0; }
+int32_t           chc_block_bucket_num(const chc_block *b)   { return b ? b->bucket_num : -1; }
 
 /* Resumable block reader. Continues a (possibly partial) block parse across
  * CHC_WOULD_BLOCK without re-parsing completed columns. Owns the `in`
  * checkpoint/rewind at packet-start and per-column granularity.
  *
  *   *blk == NULL : fresh packet. Checkpoint packet start, alloc block, parse
- *                  block-info header + ncols/nrows + per-column arrays, then
- *                  read columns from index 0.
+ *                  block-info header + ncols/nrows, allocate column arrays,
+ *                  then read columns from index 0.
  *   *blk != NULL : resume. Header already parsed; continue at *next_col,
  *                  re-reading only the in-progress column.
  *
@@ -3202,6 +3237,7 @@ chc__block_resume_in(chc_in *in, const chc_alloc *al,
     if (b == NULL) {
         b = chc__calloc(al, sizeof *b, err);
         if (!b) return CHC_ERR_OOM;
+        b->bucket_num = -1; /* BlockInfo default, kept when frame has none */
         uint64_t consumed_before = in->consumed;
 
         /* Checkpoint packet start so a mid-header would-block rewinds here. */
@@ -3533,9 +3569,9 @@ chc__write_u64_le(chc_io *io, uint64_t v, chc_err *err)
 static int
 chc__write_block_info(chc_io *io, chc_err *err)
 {
-    int rc;
     uint8_t overflows = 0;
-    if ((rc = chc__write_varuint(io, 1, err))) return rc;
+    int rc = chc__write_varuint(io, 1, err);
+    if (rc) return rc;
     if ((rc = chc__write_bytes(io, &overflows, 1, err))) return rc;
     if ((rc = chc__write_varuint(io, 2, err))) return rc;
     if ((rc = chc__write_u32_le(io, (uint32_t) -1, err))) return rc;
@@ -3573,24 +3609,28 @@ chc__write_keys_array(chc_io *io, const void *p, size_t n, int key_size,
                       chc_err *err)
 {
 #if CHC_BIG_ENDIAN
-    int rc;
     switch (key_size) {
     case 1: return n ? chc__write_bytes(io, p, n, err) : CHC_OK;
     case 2: { const uint16_t *a = p;
         for (size_t i = 0; i < n; i++) {
             uint8_t b[2] = { (uint8_t) a[i], (uint8_t) (a[i] >> 8) };
-            if ((rc = chc__write_bytes(io, b, 2, err))) return rc;
+            int rc = chc__write_bytes(io, b, 2, err);
+            if (rc) return rc;
         }
         return CHC_OK;
     }
     case 4: { const uint32_t *a = p;
-        for (size_t i = 0; i < n; i++)
-            if ((rc = chc__write_u32_le(io, a[i], err))) return rc;
+        for (size_t i = 0; i < n; i++) {
+            int rc = chc__write_u32_le(io, a[i], err);
+            if (rc) return rc;
+        }
         return CHC_OK;
     }
     case 8: { const uint64_t *a = p;
-        for (size_t i = 0; i < n; i++)
-            if ((rc = chc__write_u64_le(io, a[i], err))) return rc;
+        for (size_t i = 0; i < n; i++) {
+            int rc = chc__write_u64_le(io, a[i], err);
+            if (rc) return rc;
+        }
         return CHC_OK;
     }
     }
@@ -3661,7 +3701,6 @@ chc__col_write_prefix(chc_io *io, const chc_type *t, chc_err *err)
 static int
 chc__col_write(chc_io *io, const chc_column *c, const chc_type *t, chc_err *err)
 {
-    int rc;
     size_t es = chc_type_elem_size(t);
     if (es) {
         if (c->layout != CHC_COL_FIXED) return chc__col_write_mismatch(err, t);
@@ -3679,27 +3718,29 @@ chc__col_write(chc_io *io, const chc_column *c, const chc_type *t, chc_err *err)
                                       c->n_rows, err);
 
     case CHC_NULLABLE:
-        if (c->layout != CHC_COL_NULLABLE || t->n_children != 1)
+        if (c->layout != CHC_COL_NULLABLE)
             return chc__col_write_mismatch(err, t);
-        if (c->n_rows
-            && (rc = chc__write_bytes(io, c->nullable.null_map, c->n_rows, err)))
-            return rc;
+        if (c->n_rows) {
+            int rc = chc__write_bytes(io, c->nullable.null_map, c->n_rows, err);
+            if (rc) return rc;
+        }
         return chc__col_write(io, c->nullable.inner, t->children[0], err);
 
-    case CHC_ARRAY:
-        if (c->layout != CHC_COL_ARRAY || t->n_children != 1)
+    case CHC_ARRAY: {
+        if (c->layout != CHC_COL_ARRAY)
             return chc__col_write_mismatch(err, t);
-        if ((rc = chc__write_u64_le_array(io, c->array.offsets, c->n_rows, err)))
-            return rc;
+        int rc = chc__write_u64_le_array(io, c->array.offsets, c->n_rows, err);
+        if (rc) return rc;
         return chc__col_write(io, c->array.values, t->children[0], err);
+    }
 
     case CHC_MAP:
     case CHC_NESTED: {
-        size_t arity = t->kind == CHC_MAP ? 2 : t->n_children;
-        if (c->layout != CHC_COL_ARRAY || !arity || t->n_children != arity)
+        size_t arity = t->n_children;
+        if (c->layout != CHC_COL_ARRAY)
             return chc__col_write_mismatch(err, t);
-        if ((rc = chc__write_u64_le_array(io, c->array.offsets, c->n_rows, err)))
-            return rc;
+        int rc = chc__write_u64_le_array(io, c->array.offsets, c->n_rows, err);
+        if (rc) return rc;
         const chc_column *tup = c->array.values;
         if (!tup || tup->layout != CHC_COL_TUPLE || tup->tuple.arity != arity)
             return chc__col_write_mismatch(err, t);
@@ -3712,35 +3753,37 @@ chc__col_write(chc_io *io, const chc_column *c, const chc_type *t, chc_err *err)
     case CHC_TUPLE:
         if (c->layout != CHC_COL_TUPLE || c->tuple.arity != t->n_children)
             return chc__col_write_mismatch(err, t);
-        for (size_t i = 0; i < t->n_children; i++)
-            if ((rc = chc__col_write(io, c->tuple.children[i], t->children[i], err)))
-                return rc;
+        for (size_t i = 0; i < t->n_children; i++) {
+            int rc = chc__col_write(io, c->tuple.children[i], t->children[i], err);
+            if (rc) return rc;
+        }
         return CHC_OK;
 
     case CHC_QBIT: {
-        size_t bits = chc_type_qbit_element_size(t);
-        if (!bits || t->n_children != 1
-            || c->layout != CHC_COL_TUPLE || c->tuple.arity != bits)
+        size_t planes = chc_type_qbit_element_size(t)
+                      * (t->qbit.dimension / t->qbit.stride);
+        if (c->layout != CHC_COL_TUPLE || c->tuple.arity != planes)
             return chc__col_write_mismatch(err, t);
-        size_t bytes_per_plane = (chc_type_qbit_dimension(t) + 7) / 8;
-        for (size_t i = 0; i < bits; i++) {
+        size_t bytes_per_plane = (t->qbit.stride + 7) / 8;
+        for (size_t i = 0; i < planes; i++) {
             const chc_column *pl = c->tuple.children[i];
             if (pl->layout != CHC_COL_FIXED) return chc__col_write_mismatch(err, t);
-            if (c->n_rows && (rc = chc__write_bytes(io, pl->fixed.data,
-                                                    c->n_rows * bytes_per_plane, err)))
-                return rc;
+            if (c->n_rows) {
+                int rc = chc__write_bytes(io, pl->fixed.data,
+                                           c->n_rows * bytes_per_plane, err);
+                if (rc) return rc;
+            }
         }
         return CHC_OK;
     }
 
     case CHC_LOW_CARDINALITY: {
-        if (c->layout != CHC_COL_LOW_CARDINALITY || t->n_children != 1)
+        if (c->layout != CHC_COL_LOW_CARDINALITY)
             return chc__col_write_mismatch(err, t);
         /* Empty LC, including one under empty Array, has no body */
         if (c->n_rows == 0) return CHC_OK;
         const chc_type *inner = t->children[0];
-        const chc_type *dict_type = (inner->kind == CHC_NULLABLE
-                                     && inner->n_children == 1)
+        const chc_type *dict_type = inner->kind == CHC_NULLABLE
                                   ? inner->children[0] : inner;
         /* Reader wraps LC(Nullable) dict in Nullable for caller dispatch. Wire
          * body contains inner-typed strings with null sentinel at slot 0.
@@ -3759,7 +3802,8 @@ chc__col_write(chc_io *io, const chc_column *c, const chc_type *t, chc_err *err)
         }
         flags |= CHC__LC_HAS_ADDITIONAL_KEYS;
         flags |= CHC__LC_NEED_UPDATE_DICT;
-        if ((rc = chc__write_u64_le(io, flags, err))) return rc;
+        int rc = chc__write_u64_le(io, flags, err);
+        if (rc) return rc;
         if ((rc = chc__write_u64_le(io, (uint64_t) c->lc.dict_n, err))) return rc;
         if ((rc = chc__col_write(io, dictc, dict_type, err))) return rc;
         if ((rc = chc__write_u64_le(io, (uint64_t) c->n_rows, err))) return rc;
@@ -3768,12 +3812,12 @@ chc__col_write(chc_io *io, const chc_column *c, const chc_type *t, chc_err *err)
     }
 
     case CHC_SIMPLE_AGGREGATE_FUNCTION:
-        if (t->n_children < 1) return chc__col_write_mismatch(err, t);
         return chc__col_write(io, c, t->children[0], err);
 
     case CHC_POINT:
     case CHC_RING:
     case CHC_LINE_STRING:
+    case CHC_MULTI_POINT:
     case CHC_POLYGON:
     case CHC_MULTI_LINE_STRING:
     case CHC_MULTI_POLYGON:
@@ -3785,7 +3829,8 @@ chc__col_write(chc_io *io, const chc_column *c, const chc_type *t, chc_err *err)
         size_t left = c->n_rows;
         while (left) {
             size_t take = left < sizeof zeros ? left : sizeof zeros;
-            if ((rc = chc__write_bytes(io, zeros, take, err))) return rc;
+            int rc = chc__write_bytes(io, zeros, take, err);
+            if (rc) return rc;
             left -= take;
         }
         return CHC_OK;
@@ -3827,7 +3872,9 @@ chc_block_write_cols(chc_io *io, const chc_block_col *cols,
         rc = chc__write_string(io, e->name, e->name_len, err);
         if (rc != CHC_OK) return rc;
 
-        rc = chc__write_string(io, e->type->name, e->type->name_len, err);
+        size_t type_len;
+        const char *type_name = chc_type_name(e->type, &type_len);
+        rc = chc__write_string(io, type_name, type_len, err);
         if (rc != CHC_OK) return rc;
 
         if (opts->has_custom_serialization) {

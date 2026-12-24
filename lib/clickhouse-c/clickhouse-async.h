@@ -17,8 +17,8 @@
  * recv keeps parser state alive across CHC_WOULD_BLOCK (in cli.recv_*): a Data
  * block streamed over many reads resumes at the in-progress column rather than
  * re-parsing from scratch (uncompressed path, via chc__block_resume_in).
- * Compressed Data resumes at frame granularity: at most one frame is
- * re-decompressed and one column re-parsed on retry.
+ * For compressed Data, decompress each frame once. Read all complete frames
+ * buffered for that block before parsing again.
  */
 
 #ifndef CLICKHOUSE_ASYNC_H
@@ -58,9 +58,13 @@ int  chc_async_handshake(chc_async_client *c, chc_exception **exc,
                          chc_err *err);
 int  chc_async_send_query(chc_async_client *c, const char *sql, size_t sql_len,
                           const char *query_id, size_t query_id_len, chc_err *err);
+int  chc_async_send_query_ex(chc_async_client *c, const char *sql, size_t sql_len,
+                             const chc_query_opts *opts, chc_err *err);
 int  chc_async_send_data(chc_async_client *c, const chc_block_builder *bb,
                          chc_err *err);
 int  chc_async_send_data_end(chc_async_client *c, chc_err *err);
+int  chc_async_send_prepared(chc_async_client *c, const chc_prepared_block *pb,
+                             chc_err *err);
 int  chc_async_recv_packet(chc_async_client *c, chc_packet *out, chc_err *err);
 const chc_server_info *chc_async_server_info(const chc_async_client *c);
 
@@ -205,7 +209,6 @@ chc_async_consume_out(chc_async_client *c, size_t n)
 int
 chc_async_handshake(chc_async_client *c, chc_exception **exc, chc_err *err)
 {
-    int rc;
     chc_client *cli = &c->cli;
 
     for (;;) {
@@ -225,22 +228,24 @@ chc_async_handshake(chc_async_client *c, chc_exception **exc, chc_err *err)
                 .user_len = c->user_len,
                 .password_len = c->password_len,
             };
-            rc = chc__client_send_hello(cli, &o, err);
+            int rc = chc__client_send_hello(cli, &o, err);
             if (rc != CHC_OK) return rc;
             c->hs_phase = CHC__HS_RECV_HELLO;
             continue;
         }
 
-        case CHC__HS_RECV_HELLO:
+        case CHC__HS_RECV_HELLO: {
             chc__in_checkpoint(&cli->in);
-            rc = chc__client_recv_hello(cli, exc, err);
+            int rc = chc__client_recv_hello(cli, exc, err);
             if (rc == CHC_WOULD_BLOCK) { chc__in_rewind(&cli->in); return rc; }
             if (rc != CHC_OK) return rc;  /* server exception / protocol */
             chc_in_reset(&cli->in);
             c->hs_phase = CHC__HS_POST_HELLO;
             continue;
+        }
 
-        case CHC__HS_POST_HELLO:
+        case CHC__HS_POST_HELLO: {
+            int rc;
             if (cli->server.revision >= CHC__REV_ADDENDUM) {
                 rc = chc__write_string(cli->io, "", 0, err);  /* quota_key */
                 if (rc != CHC_OK) return rc;
@@ -253,13 +258,15 @@ chc_async_handshake(chc_async_client *c, chc_exception **exc, chc_err *err)
             if (rc != CHC_OK) return rc;
             c->hs_phase = CHC__HS_RECV_PONG;
             continue;
+        }
 
-        case CHC__HS_RECV_PONG:
-            rc = chc__recv_pong(cli, exc, err);  /* owns checkpoint/rewind */
+        case CHC__HS_RECV_PONG: {
+            int rc = chc__recv_pong(cli, exc, err);  /* owns checkpoint/rewind */
             if (rc != CHC_OK) return rc;
             chc_in_reset(&cli->in);
             c->hs_phase = CHC__HS_DONE;
             continue;
+        }
 
         case CHC__HS_DONE:
         default:
@@ -276,6 +283,13 @@ chc_async_send_query(chc_async_client *c, const char *sql, size_t sql_len,
 }
 
 int
+chc_async_send_query_ex(chc_async_client *c, const char *sql, size_t sql_len,
+                        const chc_query_opts *opts, chc_err *err)
+{
+    return chc_client_send_query_ex(&c->cli, sql, sql_len, opts, err);
+}
+
+int
 chc_async_send_data(chc_async_client *c, const chc_block_builder *bb, chc_err *err)
 {
     return chc_client_send_data(&c->cli, bb, err);
@@ -285,6 +299,13 @@ int
 chc_async_send_data_end(chc_async_client *c, chc_err *err)
 {
     return chc_client_send_data(&c->cli, NULL, err);
+}
+
+int
+chc_async_send_prepared(chc_async_client *c, const chc_prepared_block *pb,
+                        chc_err *err)
+{
+    return chc_client_send_prepared(&c->cli, pb, err);
 }
 
 const chc_server_info *

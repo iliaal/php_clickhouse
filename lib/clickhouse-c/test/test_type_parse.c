@@ -76,11 +76,24 @@ test_rejects(void)
         "DateTime64(3, x)",
         "DateTime(x)",
         "Object(x)",
-        "QBit(Int32, 16)",              /* element must be a float kind */
+        "QBit(Int32, 16)",              /* element must be Int8 or float */
         "QBit(Float32 16)",             /* missing ',' */
         "QBit(Float32, x)",
         "QBit(Float32, 0)",
+        "QBit(Float32, 16, 12)",        /* stride must divide dimension */
         "Array(NoSuchType)",            /* child parse fails, no field names */
+        "Nullable",                     /* arity: readers index children[0] */
+        "Nullable()",
+        "Nullable(Int32, Int32)",
+        "Array(Int32, Int32)",
+        "Map(Int32)",
+        "LowCardinality(Int32, Int32)",
+        "LowCardinality(Nullable)",
+        "QBit",
+        "Nested",
+        "Nested()",
+        "SimpleAggregateFunction",
+        "AggregateFunction",
         "Tuple(Int32, NoSuchType)",     /* child parse fails, field names live */
         "Array(Int32 Int32)",           /* neither ',' nor ')' */
         "Tuple(x Int32 5)",             /* same, with field names live */
@@ -88,7 +101,7 @@ test_rejects(void)
         "SimpleAggregateFunction()",    /* aggregate function name missing */
         "SimpleAggregateFunction('sum', UInt64)",   /* quoted function name */
         "AggregateFunction(`sum`, Int64)",          /* quoted function name */
-        "AggregateFunction(sum)",                   /* no argument type */
+        "SimpleAggregateFunction(sum)",             /* no storage type */
         "AggregateFunction(2 sum, Int64)",          /* missing comma after version */
         "AggregateFunction(quantile(0.5, Float64",  /* unclosed parameter list */
         "AggregateFunction(sequenceMatch('(?1), DateTime)",   /* unclosed quote */
@@ -96,6 +109,8 @@ test_rejects(void)
         "JSON(`a.b` UInt32",                        /* unclosed parameter list */
         "Int32 Int32",                  /* trailing tokens */
         "Enum8('unterminated = 1)",     /* unterminated quote */
+        "Enum8('a\\' = 1)",              /* escaped closing quote */
+        "Enum8('a\\",                    /* trailing backslash */
     };
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
         expect_type_error(bad[i]);
@@ -150,12 +165,15 @@ test_accessors(void)
     chc_type_enum_at(i32, 0, NULL, NULL, NULL);          /* not an enum, no outputs */
 
     chc_type *agg  = parse_ok(&al, "SimpleAggregateFunction(sum, UInt64)");
-    chc_type *bare = parse_ok(&al, "AggregateFunction");
+    chc_type *cnt  = parse_ok(&al, "AggregateFunction(count)");
     size_t fn_len = 99;
+    CHECK(chc_type_agg_function(cnt, &fn_len) != NULL);
+    CHECK_EQ_U64(fn_len, 5);
+    CHECK_EQ_U64(chc_type_n_children(cnt), 0);
     const char *fn = chc_type_agg_function(agg, &fn_len);
     CHECK(fn != NULL);
     if (fn) CHECK_STR_EQ(fn, fn_len, "sum");
-    CHECK(chc_type_agg_function(bare, &fn_len) == NULL);
+    CHECK(chc_type_agg_function(i32, &fn_len) == NULL);
     CHECK_EQ_U64(fn_len, 0);
     CHECK(chc_type_agg_function(i32, NULL) == NULL);
     CHECK(chc_type_agg_function(NULL, &fn_len) == NULL);
@@ -164,7 +182,7 @@ test_accessors(void)
     chc_type_destroy(i32, &al);
     chc_type_destroy(en, &al);
     chc_type_destroy(agg, &al);
-    chc_type_destroy(bare, &al);
+    chc_type_destroy(cnt, &al);
 }
 
 static void
@@ -179,6 +197,8 @@ test_decimal_precision(void)
         { "Decimal256(2)",  76,  2 },
         { "Decimal(20, 4)", 20,  4 },
         { "Decimal(40, 4)", 40,  4 },
+        { "Decimal512(2)", 153,  2 },
+        { "Decimal(77, 4)", 77,  4 },
         { "Decimal",        38,  0 },   /* bare alias widens to Decimal128 */
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
@@ -194,16 +214,6 @@ test_decimal_precision(void)
     CHECK_EQ_I64(chc_type_decimal_precision(i32), 0);
     CHECK_EQ_I64(chc_type_decimal_scale(i32), 0);
     chc_type_destroy(i32, &al);
-}
-
-static void
-test_format_unnamed(void)
-{
-    current_test = "format_unnamed";
-    chc_type t = {};                    /* only the parser fills in name */
-    char buf[8] = "junk";
-    CHECK_EQ_U64(chc_type_format(&t, buf, sizeof buf), 0);
-    CHECK_EQ_U64(chc_type_format(NULL, buf, sizeof buf), 0);
 }
 
 static void
@@ -304,6 +314,66 @@ test_nested_json_params(void)
     }
 }
 
+/* Quoted bodies decode as ClickHouse reads them, server writes escapes with
+ * writeQuotedString / writeBackQuotedString */
+static void
+test_quoted_escapes(void)
+{
+    current_test = "quoted_escapes";
+    chc_alloc al = chc_alloc_stdlib();
+    static const char src[] =
+        "Enum8('plain' = 1, 'it\\'s' = 2, 'back\\\\slash' = 3, 'tab\\there' = 4, "
+        "'nl\\nx' = 5, 'nul\\0' = 6, 'sql''q' = 7, '100\\%' = 8, '\\x41\\N' = 9, '' = 10, "
+        "'\\a\\b\\e\\f\\r\\v\\xaF\\xg' = 11)";
+    static const struct { const char *name; size_t len; } want[] = {
+        { "plain", 5 }, { "it's", 4 }, { "back\\slash", 10 }, { "tab\there", 8 },
+        { "nl\nx", 4 }, { "nul\0", 4 }, { "sql'q", 5 }, { "100\\%", 5 }, { "A", 1 },
+        { "", 0 }, { "\a\b\x1B\f\r\v\xAF" "\\xg", 10 },
+    };
+    chc_type *en = parse_ok(&al, src);
+    if (en) {
+        CHECK_EQ_U64(chc_type_enum_count(en), sizeof want / sizeof *want);
+        for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
+            const char *name = NULL;
+            size_t len = 0;
+            int64_t value = 0;
+            chc_type_enum_at(en, i, &name, &len, &value);
+            CHECK_EQ_U64(len, want[i].len);
+            if (name && len == want[i].len) CHECK(memcmp(name, want[i].name, len) == 0);
+            CHECK_EQ_I64(value, (int64_t) i + 1);
+        }
+        chc_type_destroy(en, &al);
+    }
+
+    chc_type *tup = parse_ok(&al, "Tuple(`a\\tb` Int32, `c``d` Int32, \"e\\\"f\" Int32)");
+    if (tup) {
+        static const char *labels[] = { "a\tb", "c`d", "e\"f" };
+        for (size_t i = 0; i < 3; i++) {
+            size_t len = 0;
+            const char *f = chc_type_tuple_field_name(tup, i, &len);
+            CHECK(f != NULL);
+            if (f) CHECK_STR_EQ(f, len, labels[i]);
+        }
+        chc_type_destroy(tup, &al);
+    }
+
+    chc_type *dt = parse_ok(&al, "DateTime('Etc\\/UTC')");
+    if (dt) {
+        size_t len = 0;
+        const char *tz = chc_type_timezone(dt, &len);
+        CHECK(tz != NULL);
+        if (tz) CHECK_STR_EQ(tz, len, "Etc/UTC");
+        chc_type_destroy(dt, &al);
+    }
+
+    static const char *agg = "AggregateFunction(sequenceMatch('(?1)\\')'), DateTime, UInt8)";
+    chc_type *t = parse_ok(&al, agg);
+    if (t) {
+        CHECK_EQ_U64(chc_type_n_children(t), 2);
+        chc_type_destroy(t, &al);
+    }
+}
+
 /* Re-parse each type once per allocation, failing that one allocation. Every
  * unwind must report OOM & hand every byte back. */
 static void
@@ -316,10 +386,12 @@ test_oom_sweep(void)
         "Tuple(a Int32, b String)",
         "Tuple(`q u o t e d` Int32, Int32)",
         "Enum16('a' = 1, 'b' = 2)",
+        "Enum8('it\\'s' = 1, 'x''y' = 2)",
         "DateTime('UTC')",
         "DateTime64(3, 'UTC')",
         "Map(String, Array(LowCardinality(String)))",
         "QBit(Float64, 16)",
+        "QBit(Float64, 16, 8)",
         "Nested(a Int32, b String)",
         "AggregateFunction(sumMapFiltered([1, 2]), Array(UInt8), Array(UInt8))",
     };
@@ -360,10 +432,10 @@ main(void)
     test_depth_limit();
     test_accessors();
     test_decimal_precision();
-    test_format_unnamed();
     test_datetime_timezone();
     test_aggregate_function();
     test_nested_json_params();
+    test_quoted_escapes();
     test_oom_sweep();
 
     if (fail_count) {

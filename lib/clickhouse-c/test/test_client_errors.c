@@ -235,6 +235,12 @@ test_recv_packets(void)
     b = (wbuf) {}; wvar(&b, CHC_PKT_PROFILE_INFO); wvar(&b, 1);
     expect_packet("short profile info", &b, REV_MODERN, CHC_ERR_EOF, CHC_PKT_HELLO);
 
+    b = (wbuf) {}; wvar(&b, CHC_PKT_DATA); wvar(&b, CHC_MAX_STRING_SIZE + 1);
+    expect_packet("lead string too long", &b, REV_MODERN, CHC_ERR_PROTOCOL, CHC_PKT_HELLO);
+
+    b = (wbuf) {}; wvar(&b, CHC_PKT_DATA); wvar(&b, 5); w8(&b, 'x');
+    expect_packet("short lead string", &b, REV_MODERN, CHC_ERR_EOF, CHC_PKT_HELLO);
+
     /* Block body that fails to parse: the partial is dropped, not returned. */
     b = (wbuf) {};
     wvar(&b, CHC_PKT_DATA);
@@ -304,7 +310,7 @@ compress_packet(const chc_alloc *al, const uint8_t *body, size_t body_len,
     test_mem_sink_init(&packet, &packet_io);
     if (chc__write_varuint(&packet_io, CHC_PKT_DATA, &err)
         || chc__write_string(&packet_io, "", 0, &err)
-        || chc__comp_emit_chunks(&packet_io, &codec, CHC_COMP_LZ4,
+        || test_comp_emit_chunks(&packet_io, &codec, CHC_COMP_LZ4,
                                  body, body_len, al, &err)) {
         test_mem_sink_free(&packet);
         return 0;

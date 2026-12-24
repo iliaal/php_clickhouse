@@ -477,6 +477,26 @@ static void test_linestring(void) {
     free_block(b);
 }
 
+/* MultiPoint shares Ring's wire shape, Array(Point) */
+static void test_multipoint(void) {
+    current_test = "multipoint";
+    chc_block *b = read_roundtrip_block(
+        "SELECT [(1.0,2.0),(3.0,4.0),(5.0,6.0)]::MultiPoint AS mp");
+    CHECK(b != NULL); if (!b) return;
+    CHECK_EQ_I64(chc_type_kind(chc_block_column_type(b, 0)), CHC_MULTI_POINT);
+    const chc_column *c = chc_block_column(b, 0);
+    CHECK(chc_column_layout(c) == CHC_COL_ARRAY);
+    CHECK_EQ_U64(chc_column_array_offsets(c)[0], 3);
+    const chc_column *pt = chc_column_array_values(c);
+    CHECK(chc_column_layout(pt) == CHC_COL_TUPLE);
+    size_t es;
+    const double *x = chc_column_fixed_data(chc_column_tuple_child(pt, 0), &es);
+    const double *y = chc_column_fixed_data(chc_column_tuple_child(pt, 1), &es);
+    CHECK(x[0] == 1.0 && y[0] == 2.0);
+    CHECK(x[2] == 5.0 && y[2] == 6.0);
+    free_block(b);
+}
+
 /* MultiLineString shares Polygon's wire shape, Array(Array(Point)). */
 static void test_multilinestring(void) {
     current_test = "multilinestring";
@@ -944,12 +964,15 @@ static void test_type_parse_roundtrip(void) {
         "Point",
         "Ring",
         "LineString",
+        "MultiPoint",
         "Polygon",
         "MultiPolygon",
         "MultiLineString",
         "QBit(Float32, 16)",
         "QBit(BFloat16, 8)",
         "QBit(Float64, 1536)",
+        "QBit(BFloat16, 4096, 1024)",
+        "QBit(Int8, 4)",
     };
     chc_alloc al = chc_alloc_stdlib();
     for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) {
@@ -961,18 +984,9 @@ static void test_type_parse_roundtrip(void) {
             fail_count++;
             continue;
         }
-        char buf[128];
-        size_t need = chc_type_format(t, buf, sizeof buf);
-        if (need >= sizeof buf) {
-            fprintf(stderr, "%s: format overflow\n", types[i]);
-            fail_count++;
-        }
-        /* Round-trip should be identical or a normalized form */
-        if (strcmp(types[i], buf) != 0) {
-            /* For Enum the input has spaces in the formatted output too, OK */
-            fprintf(stderr, "%s: round-trip mismatch -> %s\n", types[i], buf);
-            /* not a hard fail: we exact-match the source string today */
-        }
+        size_t len;
+        const char *nm = chc_type_name(t, &len);
+        CHECK_STR_EQ(nm, len, types[i]);
         chc_type_destroy(t, &al);
     }
 }
@@ -1013,10 +1027,14 @@ static void test_qbit_parse(void) {
     current_test = "qbit_parse";
     chc_alloc al = chc_alloc_stdlib();
 
-    struct { const char *src; chc_kind elem; size_t dim, bits; } ok[] = {
-        { "QBit(Float32, 100)",  CHC_FLOAT32,   100, 32 },
-        { "QBit(BFloat16, 8)",   CHC_BFLOAT16,    8, 16 },
-        { "QBit(Float64, 1536)", CHC_FLOAT64,  1536, 64 },
+    struct { const char *src; chc_kind elem; size_t dim, stride, bits; } ok[] = {
+        { "QBit(Float32, 100)",          CHC_FLOAT32,   100,  100, 32 },
+        { "QBit(BFloat16, 8)",           CHC_BFLOAT16,    8,    8, 16 },
+        { "QBit(Int8, 64, 16)",          CHC_INT8,       64,   16,  8 },
+        { "QBit(Float64, 1536)",         CHC_FLOAT64,  1536, 1536, 64 },
+        { "QBit(Float32, 100, 100)",     CHC_FLOAT32,   100,  100, 32 },
+        { "QBit(BFloat16, 4096, 1024)",  CHC_BFLOAT16, 4096, 1024, 16 },
+        { "QBit(Float32, 8192, 8)",      CHC_FLOAT32,  8192,    8, 32 },
     };
     for (size_t i = 0; i < sizeof ok / sizeof ok[0]; i++) {
         chc_type *t = NULL; chc_err err = {};
@@ -1028,19 +1046,30 @@ static void test_qbit_parse(void) {
         }
         CHECK_EQ_I64(chc_type_kind(t), CHC_QBIT);
         CHECK_EQ_U64(chc_type_qbit_dimension(t), ok[i].dim);
+        CHECK_EQ_U64(chc_type_qbit_stride(t), ok[i].stride);
         CHECK_EQ_U64(chc_type_qbit_element_size(t), ok[i].bits);
         CHECK_EQ_U64(chc_type_n_children(t), 1);
         CHECK_EQ_I64(chc_type_kind(chc_type_child(t, 0)), ok[i].elem);
         chc_type_destroy(t, &al);
     }
 
-    /* Non-float element, missing/zero/negative dimension all rejected. */
+    /* Non-float element, missing/zero/negative dimension, stride that isn't
+     * byte aligned divisor or exceeds 1024 groups all rejected */
     const char *bad[] = {
         "QBit(Int32, 4)",
+        "QBit(UInt8, 4)",
         "QBit(String, 4)",
         "QBit(Float32, 0)",
         "QBit(Float32)",
         "QBit(Float32, -1)",
+        "QBit(Float32, 16, 0)",
+        "QBit(Float32, 16, 32)",
+        "QBit(Float32, 24, 16)",
+        "QBit(Float32, 16, 4)",
+        "QBit(Float32, 16, x)",
+        "QBit(Float32, 16, )",
+        "QBit(Float32, 16, 8, 8)",
+        "QBit(Float32, 8200, 8)",
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         chc_type *t = NULL; chc_err err = {};
@@ -1123,7 +1152,7 @@ static void test_type_parse_numeric_bounds(void) {
         "FixedString(16777215)",                  /* CHC_MAX_FIXEDSTRING_SIZE */
         "Enum8('a' = -128, 'b' = 127)",
         "Enum16('a' = -32768, 'b' = 32767)",
-        "Decimal(76, 76)",
+        "Decimal(153, 153)",
         "Decimal64(18)",
         "DateTime64(0)",
         "DateTime64(9)",
@@ -1162,7 +1191,8 @@ static void test_type_parse_numeric_bounds(void) {
         "Enum16('a' = 32768)",
         "Enum16('a' = -99999999999999999999)",
         "Decimal(0, 0)",
-        "Decimal(77, 0)",
+        "Decimal(154, 0)",
+        "Decimal512(154)",
         "Decimal(10, 11)",                        /* scale > precision */
         "Decimal(99999999999999999999, 0)",
         "Decimal32(10)",
@@ -1209,6 +1239,51 @@ static void test_temporal_default_scale(void) {
         CHECK_EQ_I64(chc_type_datetime64_scale(t), cases[i].scale);
         chc_type_destroy(t, &al);
     }
+}
+
+/* QBit(Float32, 16, 8) holding 1.0 at dim 8: 2 groups x 32 planes of
+ * FixedString(1). Dim 8 is local dim 0 of group 1, so 1.0f's set bits
+ * 23..29 land in children 32 + 2 .. 32 + 8 as 0x01 */
+static void test_qbit_stride(void) {
+    current_test = "qbit_stride";
+    chc_block *b = read_roundtrip_block(
+        "SELECT CAST(arrayMap(i -> toFloat32(i = 8), range(16)) "
+        "AS QBit(Float32, 16, 8)) AS q");
+    CHECK(b != NULL); if (!b) return;
+    const chc_type *t = chc_block_column_type(b, 0);
+    CHECK_EQ_U64(chc_type_qbit_dimension(t), 16);
+    CHECK_EQ_U64(chc_type_qbit_stride(t), 8);
+    const chc_column *c = chc_block_column(b, 0);
+    CHECK(chc_column_layout(c) == CHC_COL_TUPLE);
+    CHECK_EQ_U64(chc_column_tuple_arity(c), 64);
+    for (int p = 0; p < 64; p++) {
+        size_t es;
+        const uint8_t *d = chc_column_fixed_data(chc_column_tuple_child(c, p), &es);
+        CHECK_EQ_U64(es, 1);
+        CHECK_EQ_I64(d[0], (p >= 34 && p <= 40) ? 0x01 : 0x00);
+    }
+    free_block(b);
+}
+
+/* QBit(Int8, 4) holding [1, -1, 0, 127]: 8 planes of FixedString(1), plane p
+ * carries bit (7 - p) of each dim, dim i at byte bit i */
+static void test_qbit_int8(void) {
+    current_test = "qbit_int8";
+    chc_block *b = read_roundtrip_block(
+        "SELECT CAST([1, -1, 0, 127]::Array(Int8) AS QBit(Int8, 4)) AS q");
+    CHECK(b != NULL); if (!b) return;
+    const chc_type *t = chc_block_column_type(b, 0);
+    CHECK_EQ_I64(chc_type_kind(chc_type_child(t, 0)), CHC_INT8);
+    CHECK_EQ_U64(chc_type_qbit_element_size(t), 8);
+    const chc_column *c = chc_block_column(b, 0);
+    CHECK_EQ_U64(chc_column_tuple_arity(c), 8);
+    for (int p = 0; p < 8; p++) {
+        size_t es;
+        const uint8_t *d = chc_column_fixed_data(chc_column_tuple_child(c, p), &es);
+        CHECK_EQ_U64(es, 1);
+        CHECK_EQ_I64(d[0], p == 0 ? 0x02 : p == 7 ? 0x0b : 0x0a);
+    }
+    free_block(b);
 }
 
 /* Crafted-bytes decode. The Native wire form of QBit(T, N) is
@@ -1306,6 +1381,46 @@ static void test_qbit_decode(void) {
             free_block(b);
         }
     }
+
+    /* QBit(BFloat16, 16, 8): 2 stride groups x 16 planes of FixedString(1),
+     * group-major so plane p of group g is tuple child g * 16 + p */
+    {
+        uint8_t buf[64];
+        size_t n = 0;
+        const char *tn = "QBit(BFloat16, 16, 8)";
+        size_t tnl = strlen(tn);
+        buf[n++] = 0x01;                       /* n_columns = 1 */
+        buf[n++] = 0x01;                       /* n_rows    = 1 */
+        buf[n++] = 0x01; buf[n++] = 'q';       /* name "q"      */
+        buf[n++] = (uint8_t) tnl;
+        memcpy(buf + n, tn, tnl); n += tnl;
+        for (int k = 0; k < 32; k++) buf[n++] = (uint8_t) k;   /* 32 planes x 1 */
+
+        test_mem_src m;
+        chc_io io;
+        test_mem_src_init(&m, &io, buf, n);
+        chc_alloc al = chc_alloc_stdlib();
+        chc_block_opts opts = {};
+        chc_block *b = NULL;
+        chc_err err = {};
+        int rc = test_block_read_io(&io, &al, &opts, &b, &err);
+        CHECK(rc == CHC_OK);
+        CHECK(b != NULL);
+        if (b) {
+            CHECK_EQ_U64(chc_type_qbit_stride(chc_block_column_type(b, 0)), 8);
+            const chc_column *c = chc_block_column(b, 0);
+            CHECK_EQ_U64(chc_column_tuple_arity(c), 32);
+            for (int p = 0; p < 32; p++) {
+                size_t es;
+                const uint8_t *d = chc_column_fixed_data(chc_column_tuple_child(c, p), &es);
+                CHECK_EQ_U64(es, 1);
+                CHECK_EQ_I64(d[0], p);
+            }
+            CHECK_EQ_U64(chc_column_validate(c, &err), CHC_OK);
+            check_read_write_read(b, &al, &opts);
+            free_block(b);
+        }
+    }
 }
 
 int main(void) {
@@ -1326,6 +1441,7 @@ int main(void) {
     test_point();
     test_ring();
     test_linestring();
+    test_multipoint();
     test_polygon();
     test_multipolygon();
     test_multilinestring();
@@ -1341,6 +1457,8 @@ int main(void) {
     test_type_parse_numeric_bounds();
     test_temporal_default_scale();
     test_qbit_decode();
+    test_qbit_stride();
+    test_qbit_int8();
 
     if (fail_count) {
         fprintf(stderr, "FAIL: %d check(s) failed\n", fail_count);

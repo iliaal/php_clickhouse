@@ -1,48 +1,1414 @@
+diff --git a/LOCAL_PATCHES.md b/LOCAL_PATCHES.md
+new file mode 100644
+index 0000000..955a132
+--- /dev/null
++++ b/LOCAL_PATCHES.md
+@@ -0,0 +1,112 @@
++# Local compatibility patch
++
++This directory contains ClickHouse/clickhouse-c commit
++`9684bdd7d12a6a946dae65556f7b7560ca5973cb`, including its license,
++documentation, examples, and tests. Everything outside the patches below is
++that commit unchanged.
++
++Apply `patches/clickhouse-c/0001-php-compatibility.patch` with `git apply` from
++a checkout of that commit to reproduce the local changes. Paths in the patch
++are relative to this directory. Reapply or explicitly retire the patch when
++updating upstream.
++
++## 0001-php-compatibility.patch
++
++The patch adds the protocol behavior required by the existing PHP API:
++
++- `chc_client_opts.protocol_revision` selects an advertised revision no greater
++  than 54465. Zero preserves upstream's default. The PHP adapter uses 54459,
++  matching its previous client. `allow_legacy_server` enables the Hello,
++  ClientInfo, settings, parameter, progress, and block feature gates needed for
++  older peers. It does not change the default 54462 minimum.
++- `skip_init_ping` allows the adapter to preserve the constructor's existing
++  handshake. Zero retains upstream's Ping probe. Both synchronous and async
++  clients apply these options.
++- The Hello identity and credentials, settings, and parameters accept explicit
++  lengths when `strings_have_lengths` is true. Default callers retain their
++  NUL-terminated string behavior.
++- `chc_server_info.server_revision` preserves the server's actual revision.
++  `revision` remains the negotiated revision. The client owns the `full_name`,
++  `full_timezone`, and `full_display_name` strings and their length fields;
++  callers borrow them until close, or until a timezone update replaces that
++  field. Existing fixed arrays remain truncated compatibility views. The
++  default 4096-byte Hello string limit remains available. The PHP translation
++  unit sets `CHC_MAX_HELLO_STRING_SIZE` and `CHC_MAX_PROTOCOL_STRING_SIZE` to
++  `0x00FFFFFF`, preserving its previous metadata limit. Metadata strings grow
++  only as bytes arrive, preserving the previous client's allocation behavior.
++- `defer_data_terminator` and `chc_client_send_data_named()` allow callers to
++  send external tables before the final unnamed empty Data block. Ordinary
++  queries retain automatic finalization.
++- `test/test_wire_errors.c` adds a roundtrip of a deeply nested type whose
++  name exceeds 255 bytes.
++- `has_max_compression_chunk_size` selects a runtime compression chunk limit.
++  When present, zero means no configured cap; wire and codec size limits still
++  apply. When absent, upstream's 65535-byte default remains. Size calculations
++  are checked before frame allocation and wire narrowing. Limits up to 65535
++  bytes compress the body while serializing it, as upstream does; larger or
++  absent limits serialize the body first, so no more than its size is reserved.
++- Upstream prepared blocks are encoded for the current protocol, so
++  `chc_client_send_prepared()` refuses a server without custom serialization
++  support. Skipped protocol strings use `CHC_MAX_PROTOCOL_STRING_SIZE`.
++- `chc_column_destroy()` exposes the existing owned-column destructor. Columns
++  borrowed from blocks remain owned by their block; types remain separately
++  owned.
++- Fixed, String, nullable, array-offset, LowCardinality-index, and compressed
++  input buffers grow in steps as preceding bytes arrive. Ioless readers defer
++  allocation until the submitted payload is available. String buffers double
++  their capacity across rows. The PHP adapter trims the buffers of blocks that
++  `selectStream()` retains. Valid empty compressed frames are consumed before
++  reading the next data-bearing frame.
++  Block metadata arrays grow as
++  columns arrive, and cleanup visits only allocated slots, where upstream
++  reserves them for every declared column. Type-child and Tuple
++  field arrays grow geometrically instead of reallocating for every element.
++  In PHP compatibility mode, parsed nodes borrow length-delimited names from
++  one immutable, reference-counted spelling buffer. Partial parsing and
++  SimpleAggregateFunction unwrapping preserve ownership without copying every
++  subtree's spelling. Generic upstream mode retains separate terminated names.
++- `CHC_PHP_COMPAT=1` selects the previous column factory's supported types,
++  required temporal parameters, diagnostics, and 1 GiB decompressed-frame
++  limit. A frame that declares more output than its codec can produce from
++  its compressed bytes is rejected before the output buffer is allocated. It
++  validates offsets before consuming their nested values and checks
++  dictionary indexes before returning a block. SimpleAggregateFunction with a
++  supported terminal argument becomes that argument's type, matching the old
++  factory. LowCardinality dictionaries retain the previous String/FixedString
++  restriction beneath Nullable wrappers. Incoming DateTime timezones and named
++  Tuple fields remain intact. Empty Tuple factory errors retain their original
++  diagnostic, including inside LowCardinality dictionaries.
++  Empty DateTime, DateTime64, Time64, and fixed-width Decimal argument lists
++  retain the previous zero-precision defaults and canonical wire names. Required
++  argument failures are deferred until the factory constructs the affected node,
++  preserving both their diagnostics and outer-type rejection precedence.
++  Outgoing PHP-specific normalization belongs to the binding's column builder.
++  The mode leaves type argument counts to the column factory, which reports
++  them in the previous words, and accepts the empty compressed frames that
++  upstream now rejects.
++- In PHP compatibility mode, ClientInfo uses the same owned identity bytes as
++  Hello. `CHC_ZSTD_COMPRESSION_LEVEL=1` restores the previous encoder level;
++  without an override, the upstream ZSTD default remains available.
++- PHP Query and uncompressed Data packets coalesce small writes in an 8 KiB
++  stack buffer, matching the previous output buffer. Large payloads can write
++  directly to the transport. A Query and its automatic Data terminator share one
++  flush boundary. A successful send flushes all bytes before returning; errors
++  retain no pending buffer across calls. Compression framing and chunk limits
++  are unchanged.
++- PHP compatibility mode rejects Totals and Extremes packets with the previous
++  native errors before reading their bodies. Generic upstream clients retain
++  support for both packet types.
++
++Revision constants follow the existing vendored C++ client's feature gates and
++[ClickHouse's protocol definitions](https://github.com/ClickHouse/ClickHouse/blob/master/src/Core/ProtocolDefines.h).
++The default decoder limits remain available; PHP overrides preserve its prior
++limits and column validation remains mandatory.
++
++`test/test_php_compat.c` checks compatibility against wire fixtures, including
++legacy revisions, full metadata, explicit credential lengths, and no implicit
++Ping. These are unit tests, not live interoperability evidence.
++`test/test_client_tcp.c` adds live external-table queries with a long Enum16 type
++at revision 54459, using uncompressed, LZ4, and ZSTD connections and both capped
++and uncapped chunks. `test/test_php_live.c` repeats the compatible operations
++with `CHC_PHP_COMPAT=1` against a separate disposable server. The standard
++`bash test.sh` runner includes these tests.
+diff --git a/clickhouse-async.h b/clickhouse-async.h
+index 90f09c8..f48e7ac 100644
+--- a/clickhouse-async.h
++++ b/clickhouse-async.h
+@@ -108,18 +108,19 @@ struct chc_async_client {
+     char *database;
+     char *user;
+     char *password;
++    size_t client_name_len, database_len, user_len, password_len;
+ };
+ 
+ static char *
+-chc__async_dup(const chc_alloc *al, const char *s, chc_err *err)
++chc__async_dup(const chc_alloc *al, const char *s, size_t len, chc_err *err)
+ {
+-    return s ? chc__strdup(al, s, strlen(s), err) : NULL;
++    return s ? chc__strdup(al, s, len, err) : NULL;
+ }
+ 
+ static void
+-chc__async_free_str(const chc_alloc *al, char *s)
++chc__async_free_str(const chc_alloc *al, char *s, size_t len)
+ {
+-    if (s) al->free(al->ud, s, strlen(s) + 1);
++    if (s) al->free(al->ud, s, len + 1);
+ }
+ 
+ int
+@@ -128,6 +129,8 @@ chc_async_client_init(chc_async_client **out, const chc_client_opts *opts,
+ {
+     chc_client_opts def_opts = {0};
+     if (!opts) opts = &def_opts;
++    if (opts->protocol_revision > CHC_CLIENT_REVISION)
++        return chc__err_set(err, CHC_ERR_USAGE, "unsupported client protocol revision");
+ 
+     chc_async_client *c = chc__calloc(al, sizeof *c, err);
+     if (!c) return CHC_ERR_OOM;
+@@ -142,10 +145,14 @@ chc_async_client_init(chc_async_client **out, const chc_client_opts *opts,
+     if (rc != CHC_OK) { al->free(al->ud, c, sizeof *c); return rc; }
+ 
+     /* Own strings used after init. */
+-    if ((opts->client_name && !(c->client_name = chc__async_dup(al, opts->client_name, err))) ||
+-        (opts->database    && !(c->database    = chc__async_dup(al, opts->database,    err))) ||
+-        (opts->user        && !(c->user        = chc__async_dup(al, opts->user,        err))) ||
+-        (opts->password    && !(c->password    = chc__async_dup(al, opts->password,    err)))) {
++    c->client_name_len = opts->strings_have_lengths ? opts->client_name_len : (opts->client_name ? strlen(opts->client_name) : 0);
++    c->database_len = opts->strings_have_lengths ? opts->database_len : (opts->database ? strlen(opts->database) : 0);
++    c->user_len = opts->strings_have_lengths ? opts->user_len : (opts->user ? strlen(opts->user) : 0);
++    c->password_len = opts->strings_have_lengths ? opts->password_len : (opts->password ? strlen(opts->password) : 0);
++    if ((opts->client_name && !(c->client_name = chc__async_dup(al, opts->client_name, c->client_name_len, err))) ||
++        (opts->database    && !(c->database    = chc__async_dup(al, opts->database, c->database_len, err))) ||
++        (opts->user        && !(c->user        = chc__async_dup(al, opts->user, c->user_len, err))) ||
++        (opts->password    && !(c->password    = chc__async_dup(al, opts->password, c->password_len, err)))) {
+         chc_async_client_free(c);
+         return CHC_ERR_OOM;
+     }
+@@ -161,12 +168,14 @@ chc_async_client_free(chc_async_client *c)
+     if (!c) return;
+     const chc_alloc *al = c->cli.al;
+     chc__client_recv_state_free(&c->cli);
++    al->free(al->ud, c->cli.client_name, c->cli.client_name_len + 1);
++    chc__server_info_free(&c->cli.server, al);
+     chc_in_free(&c->cli.in);
+     chc__mem_sink_free(&c->out);
+-    chc__async_free_str(al, c->client_name);
+-    chc__async_free_str(al, c->database);
+-    chc__async_free_str(al, c->user);
+-    chc__async_free_str(al, c->password);
++    chc__async_free_str(al, c->client_name, c->client_name_len);
++    chc__async_free_str(al, c->database, c->database_len);
++    chc__async_free_str(al, c->user, c->user_len);
++    chc__async_free_str(al, c->password, c->password_len);
+     al->free(al->ud, c, sizeof *c);
+ }
+ 
+@@ -213,6 +222,11 @@ chc_async_handshake(chc_async_client *c, chc_exception **exc, chc_err *err)
+                 .database = c->database,
+                 .user = c->user,
+                 .password = c->password,
++                .strings_have_lengths = true,
++                .client_name_len = c->client_name_len,
++                .database_len = c->database_len,
++                .user_len = c->user_len,
++                .password_len = c->password_len,
+             };
+             int rc = chc__client_send_hello(cli, &o, err);
+             if (rc != CHC_OK) return rc;
+@@ -231,8 +245,15 @@ chc_async_handshake(chc_async_client *c, chc_exception **exc, chc_err *err)
+         }
+ 
+         case CHC__HS_POST_HELLO: {
+-            int rc = chc__write_string(cli->io, "", 0, err);  /* quota_key */
+-            if (rc != CHC_OK) return rc;
++            int rc;
++            if (cli->server.revision >= CHC__REV_ADDENDUM) {
++                rc = chc__write_string(cli->io, "", 0, err);  /* quota_key */
++                if (rc != CHC_OK) return rc;
++            }
++            if (cli->skip_init_ping) {
++                c->hs_phase = CHC__HS_DONE;
++                continue;
++            }
+             rc = chc_client_send_ping(cli, err);
+             if (rc != CHC_OK) return rc;
+             c->hs_phase = CHC__HS_RECV_PONG;
+diff --git a/clickhouse-client.h b/clickhouse-client.h
+index 9ae2c1e..94d4e2d 100644
+--- a/clickhouse-client.h
++++ b/clickhouse-client.h
+@@ -26,8 +26,8 @@ extern "C" {
+ /* Protocol revisions & feature gates are documented in the Native Protocol
+  * spec: clickhouse.com/docs/reference/interfaces/specs/NativeProtocol
+  *
+- * Oldest supported server is ClickHouse 23.3. Client advertises
+- * SPARSE_SERIALIZATION (54465). */
++ * The default minimum is ClickHouse 23.3. Compatibility callers can opt into
++ * legacy revision gates. The default advertised revision is 54465. */
+ #define CHC_SERVER_MIN_REVISION 54462u
+ #define CHC_CLIENT_REVISION     54465u
+ 
+@@ -49,6 +49,15 @@ typedef struct chc_client_opts {
+ 
+     /* Internal read buffer size. 0 = use CHC_READ_BUFFER (8 KiB). */
+     size_t read_buffer_bytes;
++
++    /* Compatibility overrides. Zero-initialized options retain upstream defaults. */
++    uint64_t protocol_revision;     /* 0 = CHC_CLIENT_REVISION */
++    bool skip_init_ping;
++    bool allow_legacy_server;
++    bool strings_have_lengths;
++    size_t client_name_len, database_len, user_len, password_len;
++    bool has_max_compression_chunk_size;
++    size_t max_compression_chunk_size; /* explicit 0 = no configured cap */
+ } chc_client_opts;
+ 
+ typedef struct chc_server_info {
+@@ -58,7 +67,11 @@ typedef struct chc_server_info {
+     uint64_t version_major;
+     uint64_t version_minor;
+     uint64_t version_patch;
+-    uint64_t revision;              /* min(CHC_CLIENT_REVISION, server revision) */
++    uint64_t revision;              /* min(advertised revision, server revision) */
++    uint64_t server_revision;       /* actual server revision, before negotiation */
++    /* Untruncated strings owned by the client until close or timezone update. */
++    char *full_name, *full_timezone, *full_display_name;
++    size_t full_name_len, full_timezone_len, full_display_name_len;
+ } chc_server_info;
+ 
+ typedef struct chc_client chc_client;
+@@ -84,7 +97,8 @@ int  chc_client_send_query(chc_client *c,
+                            const char *query_id, size_t query_id_len,
+                            chc_err *err);
+ 
+-/* Per-query setting. name / value are NUL-terminated. Flags layout per the
++/* Per-query setting. name / value are NUL-terminated unless strings_have_lengths.
++ * Flags layout per the
+  * Native Protocol spec (Query packet, settings entry); only the low two
+  * bits are assigned. */
+ typedef struct chc_query_setting {
+@@ -92,10 +106,13 @@ typedef struct chc_query_setting {
+     const char *value;
+     bool        important;          /* flag bit 0 */
+     bool        custom;             /* flag bit 1 (user-defined "SET custom_*=...") */
++    bool        strings_have_lengths;
++    size_t      name_len, value_len;
+ } chc_query_setting;
+ 
+ /* Per-query parameter (substituted into `{name:Type}` placeholders in the
+- * SQL text). name / value are NUL-terminated. The wire-level flags byte is
++ * SQL text). name / value are NUL-terminated unless strings_have_lengths.
++ * The wire-level flags byte is
+  * always CUSTOM. The server parses value via Field::restoreFromDump, so
+  * callers must format value as a typed Field literal: e.g. `'hello'` for a
+  * String, `42` for an integer, `[1,2,3]` for an array. NULL is `'\\N'`.
+@@ -104,6 +121,8 @@ typedef struct chc_query_setting {
+ typedef struct chc_query_param {
+     const char *name;
+     const char *value;
++    bool        strings_have_lengths;
++    size_t      name_len, value_len;
+ } chc_query_param;
+ 
+ typedef struct chc_query_opts {
+@@ -113,6 +132,7 @@ typedef struct chc_query_opts {
+     size_t                   n_settings;
+     const chc_query_param   *params;
+     size_t                   n_params;
++    bool                     defer_data_terminator;
+ } chc_query_opts;
+ 
+ int  chc_client_send_query_ex(chc_client *c,
+@@ -194,6 +214,9 @@ void chc_packet_clear(chc_client *c, chc_packet *p);
+  * sent at the end of every SendQuery. */
+ int  chc_client_send_data(chc_client *c, const chc_block_builder *bb,
+                           chc_err *err);
++int  chc_client_send_data_named(chc_client *c, const chc_block_builder *bb,
++                                const char *table_name, size_t table_name_len,
++                                chc_err *err);
+ 
+ /* Own encoded block bytes for reuse on connections with matching compression. */
+ typedef struct chc_prepared_block {
+@@ -223,19 +246,36 @@ int  chc_client_send_ping(chc_client *c, chc_err *err);
+ #include <stdlib.h>
+ #include <string.h>
+ 
+-/* Only gate above CHC_SERVER_MIN_REVISION, Progress omits total_bytes below
+- * it. TimezoneUpdate (54464) & sparse (54465) decode at any revision */
++#define CHC__REV_TEMPORARY_TABLES 50264u
++#define CHC__REV_TOTAL_ROWS_IN_PROGRESS 51554u
++#define CHC__REV_BLOCK_INFO 51903u
++#define CHC__REV_CLIENT_INFO 54032u
++#define CHC__REV_SERVER_TIMEZONE 54058u
++#define CHC__REV_QUOTA_KEY 54060u
++#define CHC__REV_SERVER_DISPLAY_NAME 54372u
++#define CHC__REV_VERSION_PATCH 54401u
++#define CHC__REV_CLIENT_WRITE_INFO 54420u
++#define CHC__REV_STRING_SETTINGS 54429u
++#define CHC__REV_INTERSERVER_SECRET 54441u
++#define CHC__REV_OPENTELEMETRY 54442u
++#define CHC__REV_DISTRIBUTED_DEPTH 54448u
++#define CHC__REV_INITIAL_QUERY_TIME 54449u
++#define CHC__REV_PARALLEL_REPLICAS 54453u
++#define CHC__REV_CUSTOM_SERIALIZATION 54454u
++#define CHC__REV_ADDENDUM 54458u
++#define CHC__REV_PARAMETERS 54459u
++#define CHC__REV_PASSWORD_RULES 54461u
++#define CHC__REV_NONCE 54462u
+ #define CHC__REV_TOTAL_BYTES_IN_PROGRESS 54463u
++#define CHC__REV_ELAPSED_NS_IN_PROGRESS 54460u
+ 
+ /* Mirror ClickHouse DBMS_MAX_HELLO_STRING_SIZE & DBMS_MAX_PASSWORD_COMPLEXITY_RULES */
+-#define CHC__MAX_HELLO_STRING   4096u
++#ifndef CHC_MAX_HELLO_STRING_SIZE
++#define CHC_MAX_HELLO_STRING_SIZE 4096u
++#endif
++#define CHC__MAX_HELLO_STRING CHC_MAX_HELLO_STRING_SIZE
+ #define CHC__MAX_PASSWORD_RULES 256u
+ 
+-static const chc_block_opts chc__tcp_block_opts = {
+-    .has_block_info = true,
+-    .has_custom_serialization = true,
+-};
+-
+ /* Client → server packet kinds. */
+ #define CHC__CLIENT_HELLO  0u
+ #define CHC__CLIENT_QUERY  1u
+@@ -252,6 +292,12 @@ struct chc_client {
+     uint64_t         client_version_major;
+     uint64_t         client_version_minor;
+     uint64_t         client_version_patch;
++    uint64_t         protocol_revision;
++    bool             skip_init_ping;
++    bool             allow_legacy_server;
++    size_t           max_compression_chunk_size;
++    char            *client_name;
++    size_t           client_name_len;
+     chc_compression  compression;
+     const chc_codec *codec;
+ 
+@@ -317,49 +363,74 @@ static int
+ chc__client_send_hello(chc_client *c, const chc_client_opts *opts, chc_err *err)
+ {
+     const char *name = opts->client_name ? opts->client_name : "clickhouse-c";
+-    size_t name_len = strlen(name);
++    size_t name_len = opts->strings_have_lengths && opts->client_name
++        ? opts->client_name_len : strlen(name);
+     const char *db  = opts->database ? opts->database : "default";
+     const char *us  = opts->user     ? opts->user     : "default";
+     const char *pw  = opts->password ? opts->password : "";
++    size_t db_len = opts->strings_have_lengths && opts->database ? opts->database_len : strlen(db);
++    size_t us_len = opts->strings_have_lengths && opts->user ? opts->user_len : strlen(us);
++    size_t pw_len = opts->strings_have_lengths && opts->password ? opts->password_len : strlen(pw);
++    if (CHC_PHP_COMPAT && !c->client_name) {
++        c->client_name = chc__strdup(c->al, name, name_len, err);
++        if (!c->client_name) return CHC_ERR_OOM;
++        c->client_name_len = name_len;
++    }
+ 
+     int rc = chc__write_varuint(c->io, CHC__CLIENT_HELLO, err);
+     if (rc) return rc;
+     if ((rc = chc__write_string (c->io, name, name_len, err)))   return rc;
+     if ((rc = chc__write_varuint(c->io, opts->client_version_major, err))) return rc;
+     if ((rc = chc__write_varuint(c->io, opts->client_version_minor, err))) return rc;
+-    if ((rc = chc__write_varuint(c->io, CHC_CLIENT_REVISION, err))) return rc;
+-    if ((rc = chc__write_string (c->io, db, strlen(db), err))) return rc;
+-    if ((rc = chc__write_string (c->io, us, strlen(us), err))) return rc;
+-    if ((rc = chc__write_string (c->io, pw, strlen(pw), err))) return rc;
++    if ((rc = chc__write_varuint(c->io, c->protocol_revision, err))) return rc;
++    if ((rc = chc__write_string (c->io, db, db_len, err))) return rc;
++    if ((rc = chc__write_string (c->io, us, us_len, err))) return rc;
++    if ((rc = chc__write_string (c->io, pw, pw_len, err))) return rc;
+     return CHC_OK;
+ }
+ 
+-/* Read Hello-bounded server string into dst, truncating to cap - 1 bytes */
+ static int
+-chc__read_server_string(chc_in *in, char *dst, size_t cap, chc_err *err)
++chc__skip_string(chc_in *in, chc_err *err)
+ {
+     uint64_t len;
+     int rc = chc__read_varuint(in, &len, err);
+     if (rc != CHC_OK) return rc;
+-    if (len > CHC__MAX_HELLO_STRING)
+-        return chc__err_set(err, CHC_ERR_PROTOCOL, "server string too long: %llu",
++    if (len > CHC_MAX_PROTOCOL_STRING_SIZE || len >= SIZE_MAX)
++        return chc__err_set(err, CHC_ERR_PROTOCOL, "string too long: %llu",
+                             (unsigned long long) len);
+-    size_t n = len < cap ? (size_t) len : cap - 1;
+-    if ((rc = chc__read_bytes(in, dst, n, err))) return rc;
+-    dst[n] = '\0';
+-    return chc__skip_bytes(in, (size_t) len - n, err);
++    return chc__skip_bytes(in, (size_t) len, err);
++}
++
++static void
++chc__server_info_free(chc_server_info *s, const chc_alloc *al)
++{
++    al->free(al->ud, s->full_name, s->full_name_len + 1);
++    al->free(al->ud, s->full_timezone, s->full_timezone_len + 1);
++    al->free(al->ud, s->full_display_name, s->full_display_name_len + 1);
++    s->full_name = s->full_timezone = s->full_display_name = NULL;
++    s->full_name_len = s->full_timezone_len = s->full_display_name_len = 0;
+ }
+ 
++/* Publish neither the full value nor its compatibility prefix until complete. */
+ static int
+-chc__skip_string(chc_in *in, chc_err *err)
++chc__read_server_string_full(chc_in *in, char *dst, size_t cap,
++                             char **full, size_t *full_len, chc_err *err)
+ {
+     uint64_t len;
+     int rc = chc__read_varuint(in, &len, err);
+     if (rc != CHC_OK) return rc;
+-    if (len > CHC_MAX_STRING_SIZE)
+-        return chc__err_set(err, CHC_ERR_PROTOCOL, "string too long: %llu",
++    if (len > CHC__MAX_HELLO_STRING || len >= SIZE_MAX)
++        return chc__err_set(err, CHC_ERR_PROTOCOL, "server string too long: %llu",
+                             (unsigned long long) len);
+-    return chc__skip_bytes(in, (size_t) len, err);
++    char *value = NULL;
++    rc = chc__read_string_body(in, (size_t) len, &value, err);
++    if (rc != CHC_OK) return rc;
++    size_t n = len < cap ? (size_t) len : cap - 1;
++    memcpy(dst, value, n);
++    dst[n] = '\0';
++    *full = value;
++    *full_len = (size_t) len;
++    return CHC_OK;
+ }
+ 
+ static void
+@@ -368,7 +439,12 @@ chc__client_setup(chc_client *c, const chc_client_opts *opts)
+     c->client_version_major = opts->client_version_major;
+     c->client_version_minor = opts->client_version_minor;
+     c->client_version_patch = opts->client_version_patch;
+-    c->server.revision = CHC_CLIENT_REVISION;
++    c->protocol_revision = opts->protocol_revision ? opts->protocol_revision : CHC_CLIENT_REVISION;
++    c->server.revision = c->protocol_revision;
++    c->skip_init_ping = opts->skip_init_ping;
++    c->allow_legacy_server = opts->allow_legacy_server;
++    c->max_compression_chunk_size = opts->has_max_compression_chunk_size
++        ? opts->max_compression_chunk_size : CHC_COMPRESS_MAX_CHUNK;
+     c->compression = opts->codec ? opts->compression : CHC_COMP_NONE;
+     c->codec       = opts->codec;
+ }
+@@ -416,32 +492,49 @@ chc__client_recv_hello(chc_client *c, chc_exception **exc, chc_err *err)
+     /* Commit only complete Hello, async handshake retries on WOULD_BLOCK */
+     chc_server_info s = {0};
+     uint64_t n_rules, nonce;
+-    if ((rc = chc__read_server_string(&c->in, s.name, sizeof s.name, err)) ||
++    if ((rc = chc__read_server_string_full(&c->in, s.name, sizeof s.name,
++                                           &s.full_name, &s.full_name_len, err)) ||
+         (rc = chc__read_varuint(&c->in, &s.version_major, err)) ||
+         (rc = chc__read_varuint(&c->in, &s.version_minor, err)) ||
+         (rc = chc__read_varuint(&c->in, &s.revision, err)))
+-        return rc;
+-    if (s.revision < CHC_SERVER_MIN_REVISION)
+-        return chc__err_set(err, CHC_ERR_PROTOCOL,
++        goto fail;
++    s.server_revision = s.revision;
++    if (!c->allow_legacy_server && s.revision < CHC_SERVER_MIN_REVISION) {
++        rc = chc__err_set(err, CHC_ERR_PROTOCOL,
+                             "server revision %llu older than %u",
+                             (unsigned long long) s.revision, CHC_SERVER_MIN_REVISION);
+-    if (s.revision > CHC_CLIENT_REVISION) s.revision = CHC_CLIENT_REVISION;
+-
+-    if ((rc = chc__read_server_string(&c->in, s.timezone, sizeof s.timezone, err)) ||
+-        (rc = chc__read_server_string(&c->in, s.display_name, sizeof s.display_name, err)) ||
+-        (rc = chc__read_varuint(&c->in, &s.version_patch, err)) ||
+-        (rc = chc__read_varuint(&c->in, &n_rules, err)))
+-        return rc;
+-    if (n_rules > CHC__MAX_PASSWORD_RULES)
+-        return chc__err_set(err, CHC_ERR_PROTOCOL, "too many password rules: %llu",
++        goto fail;
++    }
++    if (s.revision > c->protocol_revision) s.revision = c->protocol_revision;
++
++    if (s.revision >= CHC__REV_SERVER_TIMEZONE &&
++        (rc = chc__read_server_string_full(&c->in, s.timezone, sizeof s.timezone,
++                                           &s.full_timezone, &s.full_timezone_len, err))) goto fail;
++    if (s.revision >= CHC__REV_SERVER_DISPLAY_NAME &&
++        (rc = chc__read_server_string_full(&c->in, s.display_name, sizeof s.display_name,
++                                           &s.full_display_name, &s.full_display_name_len, err))) goto fail;
++    if (s.revision >= CHC__REV_VERSION_PATCH &&
++        (rc = chc__read_varuint(&c->in, &s.version_patch, err))) goto fail;
++    if (s.revision >= CHC__REV_PASSWORD_RULES) {
++        if ((rc = chc__read_varuint(&c->in, &n_rules, err))) goto fail;
++        if (n_rules > CHC__MAX_PASSWORD_RULES) {
++            rc = chc__err_set(err, CHC_ERR_PROTOCOL, "too many password rules: %llu",
+                             (unsigned long long) n_rules);
+-    /* Pattern & message pairs, discarded */
+-    for (uint64_t i = 0; i < 2 * n_rules; i++)
+-        if ((rc = chc__skip_string(&c->in, err))) return rc;
++            goto fail;
++        }
++        /* Pattern & message pairs, discarded */
++        for (uint64_t i = 0; i < 2 * n_rules; i++)
++            if ((rc = chc__skip_string(&c->in, err))) goto fail;
++    }
+     /* Nonce only serves interserver secret */
+-    if ((rc = chc__read_u64_le(&c->in, &nonce, err))) return rc;
++    if (s.revision >= CHC__REV_NONCE &&
++        (rc = chc__read_u64_le(&c->in, &nonce, err))) goto fail;
++    chc__server_info_free(&c->server, c->al);
+     c->server = s;
+     return CHC_OK;
++fail:
++    chc__server_info_free(&s, c->al);
++    return rc;
+ }
+ 
+ static int
+@@ -477,6 +570,8 @@ chc_client_init(chc_client **out, const chc_client_opts *opts,
+ {
+     chc_client_opts def_opts = {0};
+     if (!opts) opts = &def_opts;
++    if (opts->protocol_revision > CHC_CLIENT_REVISION)
++        return chc__err_set(err, CHC_ERR_USAGE, "unsupported client protocol revision");
+ 
+     chc_client *c = chc__calloc(al, sizeof *c, err);
+     if (!c) return CHC_ERR_OOM;
+@@ -494,8 +589,10 @@ chc_client_init(chc_client **out, const chc_client_opts *opts,
+     if (rc != CHC_OK) goto fail;
+ 
+     /* Addendum: send empty quota_key. */
+-    rc = chc__write_string(c->io, "", 0, err);
+-    if (rc != CHC_OK) goto fail;
++    if (c->server.revision >= CHC__REV_ADDENDUM) {
++        rc = chc__write_string(c->io, "", 0, err);
++        if (rc != CHC_OK) goto fail;
++    }
+ 
+     /* Probe Ping. Server-side late-stage rejections (eg invalid
+      * default_database in 24.x) only surface after the Addendum is read,
+@@ -503,15 +600,19 @@ chc_client_init(chc_client **out, const chc_client_opts *opts,
+      * caller's first query: caller's writes may hit ECONNRESET before the
+      * exception packet is read. The Ping forces a round-trip here so the
+      * exception is delivered at init time instead. */
+-    rc = chc_client_send_ping(c, err);
+-    if (rc != CHC_OK) goto fail;
+-    rc = chc__recv_pong(c, exc, err);
+-    if (rc != CHC_OK) goto fail;
++    if (!c->skip_init_ping) {
++        rc = chc_client_send_ping(c, err);
++        if (rc != CHC_OK) goto fail;
++        rc = chc__recv_pong(c, exc, err);
++        if (rc != CHC_OK) goto fail;
++    }
+ 
+     *out = c;
+     return CHC_OK;
+ 
+ fail:
++    al->free(al->ud, c->client_name, c->client_name_len + 1);
++    chc__server_info_free(&c->server, al);
+     chc_in_free(&c->in);
+     al->free(al->ud, c, sizeof *c);
+     *out = NULL;
+@@ -523,6 +624,8 @@ chc_client_close(chc_client *c)
+ {
+     if (!c) return;
+     chc__client_recv_state_free(c);
++    c->al->free(c->al->ud, c->client_name, c->client_name_len + 1);
++    chc__server_info_free(&c->server, c->al);
+     chc_in_free(&c->in);
+     c->al->free(c->al->ud, c, sizeof *c);
+ }
+@@ -549,49 +652,218 @@ chc_client_send_cancel(chc_client *c, chc_err *err)
+  * both the uncompressed direct path and the compressed buffer-then-emit
+  * path. */
+ static int
+-chc__client_write_block_body(chc_io *sink, const chc_block_builder *bb,
+-                             chc_err *err)
++chc__write_block_body(chc_io *sink, const chc_block_builder *bb,
++                      const chc_block_opts *opts, chc_err *err)
+ {
+-    if (bb) return chc_block_write(sink, bb, &chc__tcp_block_opts, err);
++    if (bb) return chc_block_write(sink, bb, opts, err);
+ 
+-    int rc = chc__write_block_info(sink, err);
+-    if (rc) return rc;
++    int rc = CHC_OK;
++    if (opts->has_block_info && (rc = chc__write_block_info(sink, err))) return rc;
+     if ((rc = chc__write_varuint(sink, 0, err))) return rc;  /* n_cols */
+     if ((rc = chc__write_varuint(sink, 0, err))) return rc;  /* n_rows */
+     return CHC_OK;
+ }
+ 
++static int
++chc__client_write_block_body(chc_client *c, chc_io *sink, const chc_block_builder *bb,
++                             chc_err *err)
++{
++    chc_block_opts opts = {
++        .has_block_info = c->server.revision >= CHC__REV_BLOCK_INFO,
++        .has_custom_serialization = c->server.revision >= CHC__REV_CUSTOM_SERIALIZATION,
++    };
++    return chc__write_block_body(sink, bb, &opts, err);
++}
++
++typedef struct {
++    chc_io *destination;
++    size_t used;
++    uint8_t data[8192];
++} chc__data_sink;
++
++static int
++chc__data_sink_flush(chc__data_sink *sink, chc_err *err)
++{
++    if (!sink->used) return CHC_OK;
++    int rc = chc__write_bytes(sink->destination, sink->data, sink->used, err);
++    if (rc == CHC_OK) sink->used = 0;
++    return rc;
++}
++
++static int
++chc__data_sink_write(void *ud, const void *data, size_t len, chc_err *err)
++{
++    chc__data_sink *sink = ud;
++    if (len > sizeof sink->data - sink->used) {
++        int rc = chc__data_sink_flush(sink, err);
++        if (rc != CHC_OK) return rc;
++        if (len > sizeof sink->data / 2)
++            return chc__write_bytes(sink->destination, data, len, err);
++    }
++    if (len) memcpy(sink->data + sink->used, data, len);
++    sink->used += len;
++    return CHC_OK;
++}
++
+ /* Write a Data packet. bb may be NULL for an empty (0 columns, 0 rows)
+  * block — the terminator the server uses to detect end-of-INSERT and
+  * end-of-query-text. */
+ static int
+-chc__client_write_data(chc_client *c, const chc_block_builder *bb, chc_err *err)
++chc__client_write_data(chc_client *c, chc_io *io, const chc_block_builder *bb,
++                        const char *table_name, size_t table_name_len, chc_err *err)
+ {
+-    int rc = chc__write_varuint(c->io, CHC__CLIENT_DATA, err);
+-    if (rc) return rc;
+-    /* Temporary table name (always empty from us). */
+-    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;
++    int rc;
++    chc__data_sink buffered;
++    buffered.destination = io;
++    buffered.used = 0;
++    chc_io buffered_io = {.ud = &buffered, .write = chc__data_sink_write};
++    chc_io *sink = CHC_PHP_COMPAT && c->compression == CHC_COMP_NONE
++        ? &buffered_io : io;
++    if ((rc = chc__write_varuint(sink, CHC__CLIENT_DATA, err))) return rc;
++    if (c->server.revision >= CHC__REV_TEMPORARY_TABLES &&
++        (rc = chc__write_string(sink, table_name, table_name_len, err))) return rc;
+ 
+     if (c->compression == CHC_COMP_NONE) {
+-        return chc__client_write_block_body(c->io, bb, err);
++        rc = chc__client_write_block_body(c, sink, bb, err);
++        if (rc == CHC_OK && CHC_PHP_COMPAT) rc = chc__data_sink_flush(&buffered, err);
++        return rc;
+     }
+ 
+     if (!c->codec)
+         return chc__err_set(err, CHC_ERR_USAGE,
+                             "compression enabled but codec is NULL");
+ 
+-    chc__frame_sink fs;
+-    chc_io frames_io;
+-    rc = chc__frame_sink_init(&fs, &frames_io, c->io, c->codec, c->compression,
+-                              c->al, err);
+-    if (rc == CHC_OK) rc = chc__client_write_block_body(&frames_io, bb, err);
+-    return chc__frame_sink_finish(&fs, rc, err);
++    size_t max_chunk = c->max_compression_chunk_size;
++    if (max_chunk && max_chunk <= CHC_COMPRESS_MAX_CHUNK) {
++        chc__frame_sink fs;
++        chc_io frames_io;
++        rc = chc__frame_sink_init(&fs, &frames_io, io, c->codec, c->compression,
++                                  max_chunk, c->al, err);
++        if (rc == CHC_OK) rc = chc__client_write_block_body(c, &frames_io, bb, err);
++        return chc__frame_sink_finish(&fs, rc, err);
++    }
++
++    /* A larger or unlimited chunk is only as long as the body, so size it from
++     * the serialized body instead of reserving the whole cap up front. */
++    chc__mem_sink ms;
++    chc_io sink_io;
++    chc__mem_sink_init(&ms, &sink_io, c->al);
++    rc = chc__client_write_block_body(c, &sink_io, bb, err);
++    if (rc != CHC_OK) { chc__mem_sink_free(&ms); return rc; }
++    rc = chc__comp_emit_chunks_sized(io, c->codec, c->compression,
++                                     ms.buf, ms.len, max_chunk, c->al, err);
++    chc__mem_sink_free(&ms);
++    return rc;
+ }
+ 
+ int
+ chc_client_send_data(chc_client *c, const chc_block_builder *bb, chc_err *err)
+ {
+-    return chc__client_write_data(c, bb, err);
++    return chc__client_write_data(c, c->io, bb, "", 0, err);
++}
++
++int
++chc_client_send_data_named(chc_client *c, const chc_block_builder *bb,
++                           const char *table_name, size_t table_name_len, chc_err *err)
++{
++    if (!c || (!table_name && table_name_len))
++        return chc__err_set(err, CHC_ERR_USAGE, "invalid named Data arguments");
++    if (table_name_len && c->server.revision < CHC__REV_TEMPORARY_TABLES)
++        return chc__err_set(err, CHC_ERR_USAGE, "server does not support external tables");
++    return chc__client_write_data(c, c->io, bb, table_name, table_name_len, err);
++}
++
++static int
++chc__client_write_query(chc_client *c, chc_io *sink, const char *sql, size_t sql_len,
++                         const chc_query_opts *opts, chc_err *err)
++{
++    chc_query_opts def = {0};
++    if (!opts) opts = &def;
++    if (opts->n_settings && c->server.revision < CHC__REV_STRING_SETTINGS)
++        return chc__err_set(err, CHC_ERR_USAGE, "server does not support string query settings");
++
++    int rc;
++    if ((rc = chc__write_varuint(sink, CHC__CLIENT_QUERY, err))) return rc;
++    if ((rc = chc__write_string (sink, opts->query_id, opts->query_id_len, err))) return rc;
++
++    /* ClientInfo. Body layout per the Native Protocol spec (Query packet).
++     * We send the minimum the server tolerates (initial fields blank,
++     * iface=TCP); only client_name identifies us. */
++    uint8_t query_kind = 1;       /* INITIAL_QUERY */
++    uint8_t z8[8] = {0};
++    uint8_t iface_type = 1;       /* TCP */
++    uint8_t no_otel = 0;
++    if (c->server.revision >= CHC__REV_CLIENT_INFO) {
++    if ((rc = chc__write_bytes (sink, &query_kind, 1, err))) return rc;
++    if ((rc = chc__write_string(sink, "", 0, err))) return rc;  /* initial_user */
++    if ((rc = chc__write_string(sink, "", 0, err))) return rc;  /* initial_query_id */
++    if ((rc = chc__write_string(sink, "[::ffff:127.0.0.1]:0", 20, err))) return rc;
++    if (c->server.revision >= CHC__REV_INITIAL_QUERY_TIME &&
++        (rc = chc__write_bytes (sink, z8, 8, err))) return rc;
++    if ((rc = chc__write_bytes (sink, &iface_type, 1, err))) return rc;
++    if ((rc = chc__write_string(sink, "", 0, err))) return rc;  /* os_user */
++    if ((rc = chc__write_string(sink, "", 0, err))) return rc;  /* client_hostname */
++    if ((rc = chc__write_string(sink,
++        c->client_name ? c->client_name : "clickhouse-c client",
++        c->client_name ? c->client_name_len : 19, err))) return rc;
++    if ((rc = chc__write_varuint(sink, c->client_version_major, err))) return rc;
++    if ((rc = chc__write_varuint(sink, c->client_version_minor, err))) return rc;
++    if ((rc = chc__write_varuint(sink, c->protocol_revision, err))) return rc;
++    if (c->server.revision >= CHC__REV_QUOTA_KEY &&
++        (rc = chc__write_string(sink, "", 0, err))) return rc;
++    if (c->server.revision >= CHC__REV_DISTRIBUTED_DEPTH &&
++        (rc = chc__write_varuint(sink, 0, err))) return rc;
++    if (c->server.revision >= CHC__REV_VERSION_PATCH &&
++        (rc = chc__write_varuint(sink, c->client_version_patch, err))) return rc;
++    if (c->server.revision >= CHC__REV_OPENTELEMETRY &&
++        (rc = chc__write_bytes (sink, &no_otel, 1, err))) return rc;
++    /* Parallel replicas: collaborate_with_initiator, count, number */
++    if (c->server.revision >= CHC__REV_PARALLEL_REPLICAS) {
++        if ((rc = chc__write_varuint(sink, 0, err))) return rc;
++        if ((rc = chc__write_varuint(sink, 0, err))) return rc;
++        if ((rc = chc__write_varuint(sink, 0, err))) return rc;
++    }
++    }
++
++    /* Per-query settings: name + varuint(flags) + value, repeated, then
++     * empty-string terminator. */
++    for (size_t i = 0; i < opts->n_settings; i++) {
++        const chc_query_setting *s = &opts->settings[i];
++        size_t nlen = s->strings_have_lengths ? s->name_len : (s->name ? strlen(s->name) : 0);
++        size_t vlen = s->strings_have_lengths ? s->value_len : (s->value ? strlen(s->value) : 0);
++        uint64_t flags = (s->important ? 1u : 0u) | (s->custom ? 2u : 0u);
++        if ((rc = chc__write_string (sink, s->name,  nlen, err))) return rc;
++        if ((rc = chc__write_varuint(sink, flags, err))) return rc;
++        if ((rc = chc__write_string (sink, s->value, vlen, err))) return rc;
++    }
++    if ((rc = chc__write_string(sink, "", 0, err))) return rc;
++
++    if (c->server.revision >= CHC__REV_INTERSERVER_SECRET &&
++        (rc = chc__write_string(sink, "", 0, err))) return rc;
++
++    /* Stages::Complete = 2. */
++    if ((rc = chc__write_varuint(sink, 2, err))) return rc;
++    /* Compression state: 1 if enabled, 0 otherwise. */
++    if ((rc = chc__write_varuint(sink,
++        c->compression != CHC_COMP_NONE ? 1u : 0u, err))) return rc;
++    /* Query text. */
++    if ((rc = chc__write_string(sink, sql, sql_len, err))) return rc;
++
++    /* Parameters: same shape as settings; flags always CUSTOM (bit 1). */
++    if (c->server.revision >= CHC__REV_PARAMETERS) {
++    for (size_t i = 0; i < opts->n_params; i++) {
++        const chc_query_param *p = &opts->params[i];
++        size_t nlen = p->strings_have_lengths ? p->name_len : (p->name ? strlen(p->name) : 0);
++        size_t vlen = p->strings_have_lengths ? p->value_len : (p->value ? strlen(p->value) : 0);
++        if ((rc = chc__write_string (sink, p->name,  nlen, err))) return rc;
++        if ((rc = chc__write_varuint(sink, 2u, err))) return rc;
++        if ((rc = chc__write_string (sink, p->value, vlen, err))) return rc;
++    }
++    if ((rc = chc__write_string(sink, "", 0, err))) return rc;
++    }
++
++    /* Finalize: send an empty Data block as the query-text terminator. */
++    return opts->defer_data_terminator ? CHC_OK : chc__client_write_data(c, sink, NULL, "", 0, err);
+ }
+ 
+ int
+@@ -610,16 +882,22 @@ chc_block_prepare(const chc_block_builder *bb, chc_compression compression,
+     chc__mem_sink sink;
+     chc_io sink_io;
+     chc__mem_sink_init(&sink, &sink_io, al);
++    /* No connection yet, so encode for the current protocol;
++     * chc_client_send_prepared refuses older peers. */
++    const chc_block_opts opts = {
++        .has_block_info = true,
++        .has_custom_serialization = true,
++    };
+     int rc;
+     if (compression == CHC_COMP_NONE) {
+-        rc = chc__client_write_block_body(&sink_io, bb, err);
++        rc = chc__write_block_body(&sink_io, bb, &opts, err);
+         out->raw_len = sink.len;
+     } else {
+         chc__frame_sink fs;
+         chc_io frames_io;
+         rc = chc__frame_sink_init(&fs, &frames_io, &sink_io, codec, compression,
+-                                  al, err);
+-        if (rc == CHC_OK) rc = chc__client_write_block_body(&frames_io, bb, err);
++                                  CHC_COMPRESS_MAX_CHUNK, al, err);
++        if (rc == CHC_OK) rc = chc__write_block_body(&frames_io, bb, &opts, err);
+         rc = chc__frame_sink_finish(&fs, rc, err);
+         out->raw_len = fs.total;
+     }
+@@ -646,6 +924,9 @@ chc_client_send_prepared(chc_client *c, const chc_prepared_block *pb,
+     if (pb->compression != c->compression)
+         return chc__err_set(err, CHC_ERR_USAGE,
+                             "prepared block compression differs from connection");
++    if (c->server.revision < CHC__REV_CUSTOM_SERIALIZATION)
++        return chc__err_set(err, CHC_ERR_USAGE,
++                            "server does not support prepared blocks");
+     int rc = chc__write_varuint(c->io, CHC__CLIENT_DATA, err);
+     if (rc) return rc;
+     if ((rc = chc__write_string(c->io, "", 0, err))) return rc;
+@@ -656,77 +937,14 @@ int
+ chc_client_send_query_ex(chc_client *c, const char *sql, size_t sql_len,
+                          const chc_query_opts *opts, chc_err *err)
+ {
+-    chc_query_opts def = {0};
+-    if (!opts) opts = &def;
+-
+-    int rc = chc__write_varuint(c->io, CHC__CLIENT_QUERY, err);
+-    if (rc) return rc;
+-    if ((rc = chc__write_string (c->io, opts->query_id, opts->query_id_len, err))) return rc;
+-
+-    /* ClientInfo. Body layout per the Native Protocol spec (Query packet).
+-     * We send the minimum the server tolerates (initial fields blank,
+-     * iface=TCP); only client_name identifies us. */
+-    uint8_t query_kind = 1;       /* INITIAL_QUERY */
+-    uint8_t z8[8] = {0};
+-    uint8_t iface_type = 1;       /* TCP */
+-    uint8_t no_otel = 0;
+-    if ((rc = chc__write_bytes (c->io, &query_kind, 1, err))) return rc;
+-    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;  /* initial_user */
+-    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;  /* initial_query_id */
+-    if ((rc = chc__write_string(c->io, "[::ffff:127.0.0.1]:0", 20, err))) return rc;
+-    if ((rc = chc__write_bytes (c->io, z8, 8, err))) return rc;  /* initial_query_start_time */
+-    if ((rc = chc__write_bytes (c->io, &iface_type, 1, err))) return rc;
+-    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;  /* os_user */
+-    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;  /* client_hostname */
+-    if ((rc = chc__write_string(c->io, "clickhouse-c client", 19, err))) return rc;
+-    if ((rc = chc__write_varuint(c->io, c->client_version_major, err))) return rc;
+-    if ((rc = chc__write_varuint(c->io, c->client_version_minor, err))) return rc;
+-    if ((rc = chc__write_varuint(c->io, CHC_CLIENT_REVISION, err))) return rc;
+-    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;  /* quota_key */
+-    if ((rc = chc__write_varuint(c->io, 0, err))) return rc;     /* distributed_depth */
+-    if ((rc = chc__write_varuint(c->io, c->client_version_patch, err))) return rc;
+-    if ((rc = chc__write_bytes (c->io, &no_otel, 1, err))) return rc;
+-    /* Parallel replicas: collaborate_with_initiator, count, number */
+-    if ((rc = chc__write_varuint(c->io, 0, err))) return rc;
+-    if ((rc = chc__write_varuint(c->io, 0, err))) return rc;
+-    if ((rc = chc__write_varuint(c->io, 0, err))) return rc;
+-
+-    /* Per-query settings: name + varuint(flags) + value, repeated, then
+-     * empty-string terminator. */
+-    for (size_t i = 0; i < opts->n_settings; i++) {
+-        const chc_query_setting *s = &opts->settings[i];
+-        size_t nlen = s->name  ? strlen(s->name)  : 0;
+-        size_t vlen = s->value ? strlen(s->value) : 0;
+-        uint64_t flags = (s->important ? 1u : 0u) | (s->custom ? 2u : 0u);
+-        if ((rc = chc__write_string (c->io, s->name,  nlen, err))) return rc;
+-        if ((rc = chc__write_varuint(c->io, flags, err))) return rc;
+-        if ((rc = chc__write_string (c->io, s->value, vlen, err))) return rc;
+-    }
+-    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;
+-
+-    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;  /* interserver secret */
+-
+-    /* Stages::Complete = 2. */
+-    if ((rc = chc__write_varuint(c->io, 2, err))) return rc;
+-    /* Compression state: 1 if enabled, 0 otherwise. */
+-    if ((rc = chc__write_varuint(c->io,
+-        c->compression != CHC_COMP_NONE ? 1u : 0u, err))) return rc;
+-    /* Query text. */
+-    if ((rc = chc__write_string(c->io, sql, sql_len, err))) return rc;
+-
+-    /* Parameters: same shape as settings; flags always CUSTOM (bit 1). */
+-    for (size_t i = 0; i < opts->n_params; i++) {
+-        const chc_query_param *p = &opts->params[i];
+-        size_t nlen = p->name  ? strlen(p->name)  : 0;
+-        size_t vlen = p->value ? strlen(p->value) : 0;
+-        if ((rc = chc__write_string (c->io, p->name,  nlen, err))) return rc;
+-        if ((rc = chc__write_varuint(c->io, 2u, err))) return rc;
+-        if ((rc = chc__write_string (c->io, p->value, vlen, err))) return rc;
+-    }
+-    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;
+-
+-    /* Finalize: send an empty Data block as the query-text terminator. */
+-    return chc__client_write_data(c, NULL, err);
++    if (!CHC_PHP_COMPAT) return chc__client_write_query(c, c->io, sql, sql_len, opts, err);
++
++    /* The Query and automatic Data terminator share the former C++ client's
++     * flush boundary. The stack buffer never remains attached to the client. */
++    chc__data_sink buffered = {.destination = c->io, .used = 0};
++    chc_io sink = {.ud = &buffered, .write = chc__data_sink_write};
++    int rc = chc__client_write_query(c, &sink, sql, sql_len, opts, err);
++    return rc == CHC_OK ? chc__data_sink_flush(&buffered, err) : rc;
+ }
+ 
+ int
+@@ -828,7 +1046,9 @@ chc__recv_block_compressed_resume(chc_client *c, const chc_block_opts *opts,
+                 chc__client_recv_state_free(c);
+                 return frc;
+             }
+-            /* Copy decompressed bytes so the next frame can reuse frame_buf. */
++            /* Copy decompressed bytes so the next frame can reuse frame_buf.
++             * An empty frame carries none. */
++            if (!c->recv_decomp.frame_fill) continue;
+             int rc = chc_in_submit(&c->recv_dec_in, c->recv_decomp.frame_buf,
+                                    c->recv_decomp.frame_fill, err);
+             if (rc != CHC_OK) {
+@@ -868,7 +1088,11 @@ static int
+ chc__recv_packet_resumable(chc_client *c, chc_packet *out, chc_err *err)
+ {
+     bool ioless = c->in.io == NULL;
+-    const chc_block_opts *opts = &chc__tcp_block_opts;
++    chc_block_opts block_opts = {
++        .has_block_info = c->server.revision >= CHC__REV_BLOCK_INFO,
++        .has_custom_serialization = c->server.revision >= CHC__REV_CUSTOM_SERIALIZATION,
++    };
++    const chc_block_opts *opts = &block_opts;
+     int rc;
+     int is_log = 0;  /* LOG/PROFILE_EVENTS: never compressed */
+ 
+@@ -879,28 +1103,36 @@ chc__recv_packet_resumable(chc_client *c, chc_packet *out, chc_err *err)
+         uint64_t kind;
+         rc = chc__read_varuint(&c->in, &kind, err);
+         if (rc != CHC_OK) goto maybe_rewind;
++        if (CHC_PHP_COMPAT && (kind == CHC_PKT_TOTALS || kind == CHC_PKT_EXTREMES))
++            return chc__err_set(err, CHC_ERR_PROTOCOL, "unimplemented %llu", (unsigned long long) kind);
+ 
+         switch (kind) {
+         /* ---- control / non-block packets: parse inline ---- */
+         case CHC_PKT_EXCEPTION:
+             out->kind = CHC_PKT_EXCEPTION;
+             rc = chc__read_exception(c, &out->exception, err);  /* frees its partial on non-OK */
++            if (CHC_PHP_COMPAT && rc != CHC_OK && rc != CHC_WOULD_BLOCK && rc != CHC_ERR_OOM)
++                rc = chc__err_set(err, CHC_ERR_PROTOCOL,
++                    "server reported an error, but the exception packet could not be decoded (error details lost)");
+             if (rc != CHC_OK) goto maybe_rewind;
+             goto control_done;
+ 
+         case CHC_PKT_PROGRESS:
+             out->kind = CHC_PKT_PROGRESS;
+             if ((rc = chc__read_varuint(&c->in, &out->progress.rows,       err)) ||
+-                (rc = chc__read_varuint(&c->in, &out->progress.bytes,      err)) ||
+-                (rc = chc__read_varuint(&c->in, &out->progress.total_rows, err)))
++                (rc = chc__read_varuint(&c->in, &out->progress.bytes,      err)))
+                 goto maybe_rewind;
++            if (c->server.revision >= CHC__REV_TOTAL_ROWS_IN_PROGRESS &&
++                (rc = chc__read_varuint(&c->in, &out->progress.total_rows, err))) goto maybe_rewind;
+             if (c->server.revision >= CHC__REV_TOTAL_BYTES_IN_PROGRESS)
+                 if ((rc = chc__read_varuint(&c->in, &out->progress.total_bytes, err)))
+                     goto maybe_rewind;
+-            if ((rc = chc__read_varuint(&c->in, &out->progress.written_rows,  err)) ||
+-                (rc = chc__read_varuint(&c->in, &out->progress.written_bytes, err)) ||
+-                (rc = chc__read_varuint(&c->in, &out->progress.elapsed_ns,    err)))
++            if (c->server.revision >= CHC__REV_CLIENT_WRITE_INFO &&
++                ((rc = chc__read_varuint(&c->in, &out->progress.written_rows,  err)) ||
++                 (rc = chc__read_varuint(&c->in, &out->progress.written_bytes, err))))
+                 goto maybe_rewind;
++            if (c->server.revision >= CHC__REV_ELAPSED_NS_IN_PROGRESS &&
++                (rc = chc__read_varuint(&c->in, &out->progress.elapsed_ns, err))) goto maybe_rewind;
+             goto control_done;
+ 
+         case CHC_PKT_PONG:
+@@ -933,8 +1165,14 @@ chc__recv_packet_resumable(chc_client *c, chc_packet *out, chc_err *err)
+         /* Empty timezone means server default, as clickhouse-client treats it */
+         case CHC_PKT_TIMEZONE_UPDATE: {
+             out->kind = CHC_PKT_TIMEZONE_UPDATE;
+-            char tz[sizeof c->server.timezone];
+-            if ((rc = chc__read_server_string(&c->in, tz, sizeof tz, err))) goto maybe_rewind;
++            char tz[sizeof c->server.timezone] = {0};
++            char *full = NULL;
++            size_t full_len = 0;
++            if ((rc = chc__read_server_string_full(&c->in, tz, sizeof tz,
++                                                   &full, &full_len, err))) goto maybe_rewind;
++            c->al->free(c->al->ud, c->server.full_timezone, c->server.full_timezone_len + 1);
++            c->server.full_timezone = full;
++            c->server.full_timezone_len = full_len;
+             memcpy(c->server.timezone, tz, sizeof tz);
+             goto control_done;
+         }
+@@ -953,9 +1191,11 @@ chc__recv_packet_resumable(chc_client *c, chc_packet *out, chc_err *err)
+                                 (unsigned long long) kind);
+         }
+ 
+-        /* Skip temp-table name or log tag preceding block */
+-        rc = chc__skip_string(&c->in, err);
+-        if (rc != CHC_OK) goto maybe_rewind;
++        if (c->server.revision >= CHC__REV_TEMPORARY_TABLES) {
++            /* Skip temp-table name or log tag preceding block */
++            rc = chc__skip_string(&c->in, err);
++            if (rc != CHC_OK) goto maybe_rewind;
++        }
+ 
+         /* Kind + leading string committed; resume owns the cursor from here.
+          * Do NOT rewind/reset on a mid-block would-block: resume re-parses only
+diff --git a/clickhouse-compression.h b/clickhouse-compression.h
+index 3e28de8..c69b404 100644
+--- a/clickhouse-compression.h
++++ b/clickhouse-compression.h
+@@ -270,7 +270,10 @@ chc_cityhash128(const void *data, size_t len,
+ #define CHC__COMP_HEADER_BYTES 9u
+ 
+ /* lz4-style fallback bound. */
+-static size_t chc__comp_default_bound(size_t n) { return n + 256 + n / 255; }
++static size_t chc__comp_default_bound(size_t n)
++{
++    return n > SIZE_MAX - 256 - n / 255 ? 0 : n + 256 + n / 255;
++}
+ 
+ /* Write one compressed frame to io. Caller has already supplied the
+  * codec for the chosen method. */
+@@ -282,6 +285,8 @@ chc__comp_emit_frame(chc_io *io, const chc_codec *codec, chc_compression m,
+     int rc;
+     uint8_t method;
+     size_t bound;
++    if (src_len > UINT32_MAX)
++        return chc__err_set(err, CHC_ERR_USAGE, "compression frame exceeds wire size");
+     switch (m) {
+     case CHC_COMP_LZ4:
+         method = CHC__COMP_LZ4;
+@@ -297,6 +302,8 @@ chc__comp_emit_frame(chc_io *io, const chc_codec *codec, chc_compression m,
+         return chc__err_set(err, CHC_ERR_USAGE,
+                             "chc__comp_emit_frame: unsupported method");
+     }
++    if (!bound || bound > SIZE_MAX - CHC__COMP_HEADER_BYTES)
++        return chc__err_set(err, CHC_ERR_OOM, "compression buffer size overflow");
+     size_t buf_cap = CHC__COMP_HEADER_BYTES + bound;
+     uint8_t *buf = chc__alloc(al, buf_cap, err);
+     if (!buf) return CHC_ERR_OOM;
+@@ -314,6 +321,10 @@ chc__comp_emit_frame(chc_io *io, const chc_codec *codec, chc_compression m,
+                                   &comp_sz, err);
+     }
+     if (rc != CHC_OK) { al->free(al->ud, buf, buf_cap); return rc; }
++    if (comp_sz > UINT32_MAX - CHC__COMP_HEADER_BYTES || comp_sz > bound) {
++        al->free(al->ud, buf, buf_cap);
++        return chc__err_set(err, CHC_ERR_USAGE, "compressed frame exceeds wire size");
++    }
+ 
+     uint32_t comp_with_hdr = (uint32_t) (comp_sz + CHC__COMP_HEADER_BYTES);
+     uint32_t orig = (uint32_t) src_len;
+@@ -383,7 +394,7 @@ chc__mem_sink_free(chc__mem_sink *s)
+     s->cap = s->len = 0;
+ }
+ 
+-/* chc_io compressing every CHC_COMPRESS_MAX_CHUNK bytes written into one
++/* chc_io compressing every `chunk` bytes written into one
+  * frame on `out`, so a body never sits uncompressed whole. */
+ typedef struct chc__frame_sink {
+     chc_io          *out;
+@@ -393,6 +404,7 @@ typedef struct chc__frame_sink {
+     uint8_t         *buf;
+     size_t           len;
+     size_t           total;
++    size_t           chunk;
+ } chc__frame_sink;
+ 
+ static int
+@@ -402,38 +414,40 @@ chc__frame_sink_write(void *ud, const void *p, size_t n, chc_err *err)
+     const uint8_t *src = p;
+     s->total += n;
+     while (n) {
+-        if (!s->len && n >= CHC_COMPRESS_MAX_CHUNK) {
++        if (!s->len && n >= s->chunk) {
+             int rc = chc__comp_emit_frame(s->out, s->codec, s->m, src,
+-                                          CHC_COMPRESS_MAX_CHUNK, s->al, err);
++                                          s->chunk, s->al, err);
+             if (rc != CHC_OK) return rc;
+-            src += CHC_COMPRESS_MAX_CHUNK;
+-            n   -= CHC_COMPRESS_MAX_CHUNK;
++            src += s->chunk;
++            n   -= s->chunk;
+             continue;
+         }
+-        size_t take = CHC_COMPRESS_MAX_CHUNK - s->len;
++        size_t take = s->chunk - s->len;
+         if (take > n) take = n;
+         memcpy(s->buf + s->len, src, take);
+         s->len += take;
+         src    += take;
+         n      -= take;
+-        if (s->len == CHC_COMPRESS_MAX_CHUNK) {
++        if (s->len == s->chunk) {
+             s->len = 0;
+             int rc = chc__comp_emit_frame(s->out, s->codec, s->m, s->buf,
+-                                          CHC_COMPRESS_MAX_CHUNK, s->al, err);
++                                          s->chunk, s->al, err);
+             if (rc != CHC_OK) return rc;
+         }
+     }
+     return CHC_OK;
+ }
+ 
++/* `chunk` is the frame's uncompressed size & must not be 0. */
+ CHC_MAYBE_UNUSED static int
+ chc__frame_sink_init(chc__frame_sink *s, chc_io *io, chc_io *out,
+                      const chc_codec *codec, chc_compression m,
+-                     const chc_alloc *al, chc_err *err)
++                     size_t chunk, const chc_alloc *al, chc_err *err)
+ {
+-    *s = (chc__frame_sink) { .out = out, .codec = codec, .m = m, .al = al };
++    *s = (chc__frame_sink) { .out = out, .codec = codec, .m = m, .al = al,
++                             .chunk = chunk };
+     *io = (chc_io) { .ud = s, .write = chc__frame_sink_write };
+-    s->buf = chc__alloc(al, CHC_COMPRESS_MAX_CHUNK, err);
++    s->buf = chc__alloc(al, chunk, err);
+     return s->buf ? CHC_OK : CHC_ERR_OOM;
+ }
+ 
+@@ -444,12 +458,31 @@ chc__frame_sink_finish(chc__frame_sink *s, int rc, chc_err *err)
+     if (rc == CHC_OK && s->len)
+         rc = chc__comp_emit_frame(s->out, s->codec, s->m, s->buf, s->len,
+                                   s->al, err);
+-    if (s->buf) s->al->free(s->al->ud, s->buf, CHC_COMPRESS_MAX_CHUNK);
++    if (s->buf) s->al->free(s->al->ud, s->buf, s->chunk);
+     s->buf = NULL;
+     s->len = 0;
+     return rc;
+ }
+ 
++/* Emit a buffered block as one or more compressed frames to io. A zero
++ * max_chunk emits one frame. */
++CHC_MAYBE_UNUSED static int
++chc__comp_emit_chunks_sized(chc_io *io, const chc_codec *codec, chc_compression m,
++                      const void *src, size_t src_len, size_t max_chunk,
++                      const chc_alloc *al, chc_err *err)
++{
++    const uint8_t *p = src;
++    size_t left = src_len;
++    while (left) {
++        size_t take = max_chunk && left > max_chunk ? max_chunk : left;
++        int rc = chc__comp_emit_frame(io, codec, m, p, take, al, err);
++        if (rc != CHC_OK) return rc;
++        p    += take;
++        left -= take;
++    }
++    return CHC_OK;
++}
++
+ /* ---------- decompression side ---------- */
+ 
+ /* Adapter chc_io that produces decompressed bytes from a compressed
+@@ -479,6 +512,8 @@ chc__decomp_read_frame(chc__decomp_src *s, bool verified, chc_err *err)
+     rc = chc__read_bytes(s->raw, header, CHC__COMP_HEADER_BYTES, err);
+     if (rc) return rc;
+     uint8_t method = header[0];
++    if (CHC_PHP_COMPAT && method != CHC__COMP_LZ4 && method != CHC__COMP_ZSTD)
++        return chc__err_set(err, CHC_ERR_PROTOCOL, "unsupported compression method %u", method);
+     uint32_t comp_with_hdr, orig;
+     memcpy(&comp_with_hdr, header + 1, sizeof comp_with_hdr);
+     memcpy(&orig, header + 5, sizeof orig);
+@@ -486,12 +521,18 @@ chc__decomp_read_frame(chc__decomp_src *s, bool verified, chc_err *err)
+     orig = chc__bswap32(orig);
+     if (comp_with_hdr < CHC__COMP_HEADER_BYTES)
+         return chc__err_set(err, CHC_ERR_PROTOCOL,
+-            "compressed frame too short: %u", comp_with_hdr);
++            CHC_PHP_COMPAT ? "compressed block size %u is smaller than header, data is likely corrupted"
++                           : "compressed frame too short: %u", comp_with_hdr);
+     if (comp_with_hdr > CHC_MAX_FRAME_SIZE)
+         return chc__err_set(err, CHC_ERR_PROTOCOL,
+-            "compressed frame oversized: %u", comp_with_hdr);
+-    /* ClickHouse never writes empty frames */
+-    if (!orig || orig > CHC_MAX_FRAME_SIZE)
++            CHC_PHP_COMPAT ? "compressed block size %u exceeds maximum allowed, data is likely corrupted"
++                           : "compressed frame oversized: %u", comp_with_hdr);
++    if (CHC_PHP_COMPAT && orig > CHC_MAX_FRAME_SIZE)
++        return chc__err_set(err, CHC_ERR_PROTOCOL,
++            "decompressed block size %u exceeds maximum allowed, data is likely corrupted", orig);
++    /* ClickHouse never writes empty frames. PHP compatibility mode keeps
++     * accepting a bounded run of them, as the previous client did. */
++    if ((!CHC_PHP_COMPAT && !orig) || orig > CHC_MAX_FRAME_SIZE)
+         return chc__err_set(err, CHC_ERR_PROTOCOL,
+             "compressed frame original size invalid: %u", orig);
+     int (*decompress)(void *, const void *, size_t, void *, size_t, chc_err *);
+@@ -504,12 +545,25 @@ chc__decomp_read_frame(chc__decomp_src *s, bool verified, chc_err *err)
+         break;
+     default:
+         return chc__err_set(err, CHC_ERR_PROTOCOL,
+-            "unknown compression method 0x%02x", method);
++            CHC_PHP_COMPAT ? "unsupported compression method %u"
++                           : "unknown compression method 0x%02x", method);
+     }
+     if (!decompress)
+         return chc__err_set(err, CHC_ERR_USAGE,
+             "%s frame received but no codec configured",
+             method == CHC__COMP_LZ4 ? "LZ4" : "ZSTD");
++    /* No frame decompresses past its codec's best ratio: LZ4 emits at most
++     * 255 bytes per input byte, and every ZSTD block spends at least three
++     * header bytes on at most 128 KiB. Reject a larger declared size before
++     * reserving the output buffer for it. */
++    if (CHC_PHP_COMPAT) {
++        uint64_t body = comp_with_hdr - CHC__COMP_HEADER_BYTES;
++        uint64_t bound = method == CHC__COMP_LZ4 ? body * 255 + 64 : (body / 3 + 1) * 131072;
++        if (orig > bound)
++            return chc__err_set(err, CHC_ERR_PROTOCOL,
++                "decompressed block size %u exceeds what %u compressed bytes can hold, data is likely corrupted",
++                orig, comp_with_hdr);
++    }
+ 
+     size_t payload = comp_with_hdr - CHC__COMP_HEADER_BYTES;
+     const uint8_t *comp;
+@@ -522,15 +576,15 @@ chc__decomp_read_frame(chc__decomp_src *s, bool verified, chc_err *err)
+         raw->consumed += payload;
+     } else {
+         /* Hash header and payload together. */
+-        if (comp_with_hdr > s->comp_cap) {
++        if (CHC__COMP_HEADER_BYTES > s->comp_cap) {
+             uint8_t *nb = chc__realloc(s->al, s->comp_buf, s->comp_cap,
+-                                       comp_with_hdr, err);
++                                       CHC__COMP_HEADER_BYTES, err);
+             if (!nb) return CHC_ERR_OOM;
+-            s->comp_buf = nb; s->comp_cap = comp_with_hdr;
++            s->comp_buf = nb; s->comp_cap = CHC__COMP_HEADER_BYTES;
+         }
+         memcpy(s->comp_buf, header, CHC__COMP_HEADER_BYTES);
+-        rc = chc__read_bytes(s->raw, s->comp_buf + CHC__COMP_HEADER_BYTES,
+-                             payload, err);
++        rc = chc__read_growing(s->raw, &s->comp_buf, &s->comp_cap,
++                               CHC__COMP_HEADER_BYTES, comp_with_hdr, 4u << 20, false, err);
+         if (rc) return rc;
+         comp = s->comp_buf;
+     }
+@@ -540,7 +594,7 @@ chc__decomp_read_frame(chc__decomp_src *s, bool verified, chc_err *err)
+         chc_cityhash128(comp, comp_with_hdr, &got_lo, &got_hi);
+         if (got_lo != lo || got_hi != hi)
+             return chc__err_set(err, CHC_ERR_PROTOCOL,
+-                "compressed frame hash mismatch");
++                CHC_PHP_COMPAT ? "data was corrupted" : "compressed frame hash mismatch");
+     }
+ 
+     if (orig > s->frame_cap) {
+@@ -549,8 +603,10 @@ chc__decomp_read_frame(chc__decomp_src *s, bool verified, chc_err *err)
+         if (!nb) return CHC_ERR_OOM;
+         s->frame_buf = nb; s->frame_cap = orig;
+     }
++    uint8_t empty_output = 0;
++    void *output = orig ? (void *) s->frame_buf : (void *) &empty_output;
+     rc = decompress(s->codec->ud, comp + CHC__COMP_HEADER_BYTES,
+-                    payload, s->frame_buf, orig, err);
++                    payload, output, orig, err);
+     if (rc) return rc;
+     s->frame_pos = 0;
+     s->frame_fill = orig;
+@@ -583,7 +639,8 @@ chc__decomp_io_read(void *ud, void *buf, size_t len, size_t *out_n,
+                     chc_err *err)
+ {
+     chc__decomp_src *s = ud;
+-    if (s->frame_pos == s->frame_fill) {
++    if (!len) { *out_n = 0; return CHC_OK; }
++    while (s->frame_pos == s->frame_fill) {
+         int rc = chc__decomp_read_frame(s, false, err);
+         if (rc) { *out_n = 0; return rc; }
+     }
+@@ -644,14 +701,20 @@ chc__lz4_decompress(void *ud, const void *src, size_t src_len,
+     (void) ud;
+     int n = LZ4_decompress_safe((const char *) src, (char *) dst,
+                                 (int) src_len, (int) original);
++    if (n < 0 && CHC_PHP_COMPAT)
++        return chc__err_set(err, CHC_ERR_PROTOCOL, "can't decompress LZ4-encoded data");
+     if (n < 0 || (size_t) n != original)
+         return chc__err_set(err, CHC_ERR_PROTOCOL,
+-                            "LZ4_decompress_safe rc=%d, expected %zu",
++                            CHC_PHP_COMPAT ? "LZ4-encoded block decompressed to %d bytes, expected %zu"
++                                           : "LZ4_decompress_safe rc=%d, expected %zu",
+                             n, original);
+     return CHC_OK;
+ }
+ 
+-static size_t chc__lz4_bound(size_t n) { return (size_t) LZ4_compressBound((int) n); }
++static size_t chc__lz4_bound(size_t n)
++{
++    return n > (size_t) LZ4_MAX_INPUT_SIZE ? 0 : (size_t) LZ4_compressBound((int) n);
++}
+ 
+ void
+ chc_lz4_codec_init(chc_codec *out)
+@@ -672,12 +735,16 @@ chc_lz4_codec_init(chc_codec *out)
+ 
+ #include <zstd.h>
+ 
++#ifndef CHC_ZSTD_COMPRESSION_LEVEL
++#define CHC_ZSTD_COMPRESSION_LEVEL ZSTD_CLEVEL_DEFAULT
++#endif
++
+ static int
+ chc__zstd_compress(void *ud, const void *src, size_t src_len,
+                    void *dst, size_t dst_cap, size_t *dst_n, chc_err *err)
+ {
+     (void) ud;
+-    size_t n = ZSTD_compress(dst, dst_cap, src, src_len, ZSTD_CLEVEL_DEFAULT);
++    size_t n = ZSTD_compress(dst, dst_cap, src, src_len, CHC_ZSTD_COMPRESSION_LEVEL);
+     if (ZSTD_isError(n))
+         return chc__err_set(err, CHC_ERR_OOM,
+                             "ZSTD_compress failed: %s", ZSTD_getErrorName(n));
+@@ -693,10 +760,12 @@ chc__zstd_decompress(void *ud, const void *src, size_t src_len,
+     size_t n = ZSTD_decompress(dst, original, src, src_len);
+     if (ZSTD_isError(n))
+         return chc__err_set(err, CHC_ERR_PROTOCOL,
+-                            "ZSTD_decompress failed: %s", ZSTD_getErrorName(n));
++                            CHC_PHP_COMPAT ? "can't decompress ZSTD-encoded data, ZSTD error: %s"
++                                           : "ZSTD_decompress failed: %s", ZSTD_getErrorName(n));
+     if (n != original)
+         return chc__err_set(err, CHC_ERR_PROTOCOL,
+-                            "ZSTD_decompress produced %zu bytes, expected %zu",
++                            CHC_PHP_COMPAT ? "ZSTD-encoded block decompressed to %zu bytes, expected %zu"
++                                           : "ZSTD_decompress produced %zu bytes, expected %zu",
+                             n, original);
+     return CHC_OK;
+ }
 diff --git a/clickhouse.h b/clickhouse.h
-index 42c52e6..86f07e7 100644
+index 2094bb8..d203960 100644
 --- a/clickhouse.h
 +++ b/clickhouse.h
-@@ -26,7 +26,7 @@
- /* Macros use C23 features when available, degrading to GNU/builtin equivalent,
-  * then to harmless nop, so consumers may build under any -std >= c11 */
-
--#if defined(__has_c_attribute)
-+#if defined(__has_c_attribute) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
- #  define CHC__HAS_ATTR(x) __has_c_attribute(x)
- #else
- #  define CHC__HAS_ATTR(x) 0
-@@ -115,6 +115,9 @@ enum {
+@@ -122,6 +122,9 @@ enum {
  #ifndef CHC_ERR_MSG_LEN
  #define CHC_ERR_MSG_LEN 256
  #endif
 +#ifndef CHC_PHP_COMPAT
 +#define CHC_PHP_COMPAT 0
 +#endif
-
+ 
  typedef struct chc_err {
      char msg[CHC_ERR_MSG_LEN];
-@@ -241,6 +244,8 @@ size_t       chc_type_qbit_dimension(const chc_type *t);
-  * number of FixedString bit-plane columns the column decodes into. */
+@@ -251,6 +254,8 @@ size_t       chc_type_qbit_stride(const chc_type *t);
+  * into element_size * (N / S) FixedString bit-plane columns */
  size_t       chc_type_qbit_element_size(const chc_type *t);
  const char  *chc_type_timezone(const chc_type *t, size_t *out_len);
 +/* Borrowed spelling; use out_len. PHP compatibility nodes may share storage
 + * and are not individually NUL-terminated. */
  const char  *chc_type_name(const chc_type *t, size_t *out_len);
-
+ 
  size_t       chc_type_enum_count(const chc_type *t);
-@@ -331,6 +336,9 @@ int               chc_column_lc_key_size(const chc_column *c);
+@@ -335,6 +340,9 @@ int               chc_column_lc_key_size(const chc_column *c);
  const void       *chc_column_lc_keys(const chc_column *c);
  const chc_column *chc_column_lc_dict(const chc_column *c);
-
+ 
 +/* Free a caller-owned column tree, not a borrowed column from a block. */
 +void chc_column_destroy(chc_column *c, const chc_alloc *al);
 +
  /* Walk a column tree & enforce cross-field invariants the server itself
   * enforces on its native deserialization path:
   *   - Array offsets non-decreasing
-@@ -725,6 +733,9 @@ chc_alloc chc_alloc_stdlib(void) {
- #ifndef CHC_MAX_STRING_SIZE
- #define CHC_MAX_STRING_SIZE       (1ULL << 30)
+@@ -771,6 +779,9 @@ chc_alloc chc_alloc_stdlib(void) {
+ #if CHC_MAX_STRING_SIZE >= SIZE_MAX
+ #  error "CHC_MAX_STRING_SIZE must leave room for NUL terminator in size_t"
  #endif
 +#ifndef CHC_MAX_PROTOCOL_STRING_SIZE
 +#define CHC_MAX_PROTOCOL_STRING_SIZE CHC_MAX_STRING_SIZE
@@ -50,14 +1416,17 @@ index 42c52e6..86f07e7 100644
  #ifndef CHC_MAX_NUM_COLUMNS
  #define CHC_MAX_NUM_COLUMNS       1000000ULL
  #endif
-@@ -1007,39 +1018,134 @@ chc__read_u64_le(chc_in *in, uint64_t *out, chc_err *err)
+@@ -1063,14 +1074,77 @@ chc__read_u64_le(chc_in *in, uint64_t *out, chc_err *err)
  }
-
+ 
  static int
--chc__read_string(chc_in *in, char **out, size_t *out_len, chc_err *err)
+-chc__read_alloc(chc_in *in, size_t n, size_t pad, void **out, chc_err *err)
 +chc__read_string_body(chc_in *in, size_t len, char **out, chc_err *err)
  {
      const chc_alloc *al = in->al;
+-    void *buf = chc__alloc(al, n + pad, err);
+-    if (!buf) return CHC_ERR_OOM;
+-    int rc = n ? chc__read_bytes(in, buf, n, err) : CHC_OK;
 +    char *buf = NULL;
 +    size_t cap = 0, used = 0;
 +    uint8_t chunk[8192];
@@ -124,17 +1493,13 @@ index 42c52e6..86f07e7 100644
 +    uint8_t *buf = NULL;
 +    size_t cap = 0;
 +    int rc = chc__read_growing(in, &buf, &cap, 0, bytes, 1u << 20, false, err);
-+    if (rc != CHC_OK) {
+     if (rc != CHC_OK) {
+-        al->free(al->ud, buf, n + pad);
 +        in->al->free(in->al->ud, buf, cap);
-+        return rc;
-+    }
-+    *out = buf;
-+    return CHC_OK;
-+}
-+
-+static int
-+chc__read_string(chc_in *in, char **out, size_t *out_len, chc_err *err)
-+{
+         return rc;
+     }
+     *out = buf;
+@@ -1083,31 +1157,51 @@ chc__read_string(chc_in *in, char **out, size_t *out_len, chc_err *err)
      uint64_t len;
      int rc = chc__read_varuint(in, &len, err);
      if (rc != CHC_OK) return rc;
@@ -142,22 +1507,19 @@ index 42c52e6..86f07e7 100644
 +    if (len > CHC_MAX_PROTOCOL_STRING_SIZE || len >= SIZE_MAX)
          return chc__err_set(err, CHC_ERR_PROTOCOL, "string too long: %llu",
                              (unsigned long long) len);
--    char *buf = chc__alloc(al, len + 1, err);
--    if (!buf) return CHC_ERR_OOM;
--    if (len) {
--        rc = chc__read_bytes(in, buf, (size_t) len, err);
--        if (rc != CHC_OK) { al->free(al->ud, buf, len + 1); return rc; }
--    }
+-    void *p;
+-    rc = chc__read_alloc(in, (size_t) len, 1, &p, err);
++    rc = chc__read_string_body(in, (size_t) len, out, err);
+     if (rc != CHC_OK) return rc;
+-    char *buf = p;
 -    buf[len] = '\0';
 -    *out = buf;
-+    rc = chc__read_string_body(in, (size_t) len, out, err);
-+    if (rc != CHC_OK) return rc;
      *out_len = (size_t) len;
      return CHC_OK;
  }
-
+ 
  /* -------- type AST internals ---------- */
-
+ 
 +typedef struct {
 +    size_t refs;
 +    size_t bytes;
@@ -195,7 +1557,7 @@ index 42c52e6..86f07e7 100644
      union {
          struct { int n; }                              fixed_string;  /* FixedString(N) */
          struct { int precision, scale; }               decimal;       /* Decimal(P, S) */
-@@ -1070,12 +1176,12 @@ chc_type_destroy(chc_type *t, const chc_alloc *al)
+@@ -1138,12 +1232,12 @@ chc_type_destroy(chc_type *t, const chc_alloc *al)
      if (t->field_names) {
          for (size_t i = 0; i < t->n_children; i++)
              al->free(al->ud, t->field_names[i], t->field_name_lens[i] + 1);
@@ -211,7 +1573,7 @@ index 42c52e6..86f07e7 100644
      if (chc__kind_is_enum(t->kind) && t->enum_.items) {
          for (size_t i = 0; i < t->enum_.n; i++)
              al->free(al->ud, t->enum_.items[i].name,
-@@ -1086,7 +1192,8 @@ chc_type_destroy(chc_type *t, const chc_alloc *al)
+@@ -1154,7 +1248,8 @@ chc_type_destroy(chc_type *t, const chc_alloc *al)
          al->free(al->ud, t->temporal.tz, t->temporal.tz_len + 1);
      else if (chc__kind_is_agg(t->kind))
          al->free(al->ud, t->agg.func, t->agg.func_len + 1);
@@ -220,16 +1582,16 @@ index 42c52e6..86f07e7 100644
 +    else al->free(al->ud, t->name, t->name_len + 1);
      al->free(al->ud, t, sizeof *t);
  }
-
-@@ -1182,6 +1289,7 @@ typedef struct {
+ 
+@@ -1247,6 +1342,7 @@ typedef struct {
      const char *cur, *end;
      chc__tok    peeked;
      bool        has_peek;
 +    chc__type_spelling *spelling;
  } chc__lex;
-
- static chc__tok
-@@ -1427,11 +1535,18 @@ chc__type_push_child(const chc_alloc *al, chc_type *parent, chc_type *child,
+ 
+ /* Advance to closing quote q, skipping doubled quotes & backslash escapes */
+@@ -1480,11 +1576,18 @@ chc__type_push_child(const chc_alloc *al, chc_type *parent, chc_type *child,
                       chc_err *err)
  {
      size_t n = parent->n_children;
@@ -253,14 +1615,7 @@ index 42c52e6..86f07e7 100644
      parent->n_children = n + 1;
      return CHC_OK;
  }
-@@ -1472,24 +1587,32 @@ chc__fields_free(const chc_alloc *al, chc__fields *f)
-         al->free(al->ud, f->names[i], f->lens[i] + 1);
-     al->free(al->ud, f->names, f->n_names * sizeof *f->names);
-     al->free(al->ud, f->lens,  f->n_lens * sizeof *f->lens);
--    *f = (chc__fields) {};
-+    *f = (chc__fields) {0};
- }
-
+@@ -1531,18 +1634,26 @@ chc__fields_free(const chc_alloc *al, chc__fields *f)
  static int
  chc__fields_grow(const chc_alloc *al, chc__fields *f, size_t n, chc_err *err)
  {
@@ -292,10 +1647,10 @@ index 42c52e6..86f07e7 100644
 +    f->n_lens = next;
      return CHC_OK;
  }
-
-@@ -1504,27 +1627,35 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
+ 
+@@ -1557,27 +1668,35 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
              (unsigned long long) CHC_MAX_TYPE_DEPTH);
-
+ 
      chc__tok head = chc__eat_tok(lx);
 -    if (head.kind != CHC__TOK_NAME || head.quote)
 +    int64_t literal_number;
@@ -304,7 +1659,7 @@ index 42c52e6..86f07e7 100644
 +         (head.kind == CHC__TOK_NUMBER && chc__atoi64(head.start, head.len, &literal_number)));
 +    if (!literal && (head.kind != CHC__TOK_NAME || head.quote))
          return chc__err_set(err, CHC_ERR_TYPE, "expected type name");
-
+ 
      chc_type *t = chc__calloc(al, sizeof *t, err);
      if (!t) return CHC_ERR_OOM;
      bool decimal_alias = (head.len == 7 && memcmp(head.start, "Decimal", 7) == 0);
@@ -326,17 +1681,17 @@ index 42c52e6..86f07e7 100644
 +        t->kind = row ? (chc_kind) row->kind : CHC_KIND_COUNT;
          if (t->kind == CHC_INTERVAL) t->interval = (chc_interval_unit) row->unit;
      }
-
+ 
      const char *name_start = head.start;
      const char *name_end   = head.start + head.len;
 +    const char *canonical_name = NULL;
-
+ 
      /* ClickHouse defaults to milliseconds. */
      if (t->kind == CHC_DATETIME64 || t->kind == CHC_TIME64)
-@@ -1534,7 +1665,33 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
+@@ -1587,7 +1706,33 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
      if (chc__peek_tok(lx).kind == CHC__TOK_LPAREN) {
          chc__eat_tok(lx);
-
+ 
 -        if (t->kind == CHC_ENUM8 || t->kind == CHC_ENUM16) {
 +        bool empty_arguments = CHC_PHP_COMPAT && chc__peek_tok(lx).kind == CHC__TOK_RPAREN;
 +        if (empty_arguments) {
@@ -368,7 +1723,7 @@ index 42c52e6..86f07e7 100644
              /* 'name' = value, 'name' = value, ... */
              while (chc__peek_tok(lx).kind != CHC__TOK_RPAREN) {
                  chc__tok s = chc__eat_tok(lx);
-@@ -1572,9 +1729,14 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
+@@ -1625,9 +1770,14 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
                  return chc__err_set(err, CHC_ERR_TYPE, "FixedString: expected N");
              }
              int64_t n;
@@ -384,22 +1739,7 @@ index 42c52e6..86f07e7 100644
                  return chc__err_set(err, CHC_ERR_TYPE,
                      "FixedString: N out of range: %.*s",
                      (int) num.len, num.start);
-@@ -1768,12 +1930,12 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
-             bool        named     = (t->kind == CHC_TUPLE
-                                      || t->kind == CHC_NESTED);
-             bool        any_named = false;
--            chc__fields fields    = {};
-+            chc__fields fields    = {0};
-             for (;;) {
-                 chc__tok la = chc__peek_tok(lx);
-                 if (la.kind == CHC__TOK_RPAREN) break;
-
--                chc__tok field = {};
-+                chc__tok field = {0};
-                 bool has_field = false;
-                 if (named && la.kind == CHC__TOK_NAME) {
-                     chc__eat_tok(lx);
-@@ -1816,8 +1978,8 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
+@@ -1873,8 +2023,8 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
                                                field.quote, &flen, err)
                          : chc__strdup(al, field.start, field.len, err);
                      if (nm) {
@@ -410,7 +1750,7 @@ index 42c52e6..86f07e7 100644
                          any_named = true;
                      } else
                          rc = CHC_ERR_OOM;
-@@ -1839,6 +2001,7 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
+@@ -1896,6 +2046,7 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
              if (any_named) {
                  t->field_names     = fields.names;
                  t->field_name_lens = fields.lens;
@@ -418,10 +1758,30 @@ index 42c52e6..86f07e7 100644
              } else
                  chc__fields_free(al, &fields);
          }
-@@ -1857,26 +2020,168 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
+@@ -1914,39 +2065,183 @@ chc__parse_type(chc__lex *lx, const chc_alloc *al,
          /* Treat Decimal without parameters as Decimal128 */
      }
-
+ 
+-    /* Readers & writers index children directly */
++    /* Readers & writers index children directly. PHP compatibility mode
++     * leaves this to chc__php_factory_type, which reports its own errors. */
+     size_t arity = t->kind == CHC_MAP ? 2
+                  : (t->kind == CHC_NULLABLE || t->kind == CHC_LOW_CARDINALITY
+                     || t->kind == CHC_ARRAY || t->kind == CHC_QBIT) ? 1 : 0;
+-    if (arity ? t->n_children != arity
+-              : t->kind == CHC_AGGREGATE_FUNCTION ? !t->agg.func
+-              : !t->n_children && (t->kind == CHC_NESTED
+-                                   || t->kind == CHC_SIMPLE_AGGREGATE_FUNCTION)) {
++    if (!CHC_PHP_COMPAT
++        && (arity ? t->n_children != arity
++                  : t->kind == CHC_AGGREGATE_FUNCTION ? !t->agg.func
++                  : !t->n_children && (t->kind == CHC_NESTED
++                                       || t->kind == CHC_SIMPLE_AGGREGATE_FUNCTION))) {
+         chc_type_destroy(t, al);
+         return chc__err_set(err, CHC_ERR_TYPE, "%.*s: wrong number of argument types",
+                             (int) head.len, head.start);
+     }
+ 
 -    t->name = chc__strdup(al, name_start, (size_t) (name_end - name_start), err);
 -    if (!t->name) { chc_type_destroy(t, al); return CHC_ERR_OOM; }
 -    t->name_len = (size_t) (name_end - name_start);
@@ -436,11 +1796,11 @@ index 42c52e6..86f07e7 100644
 +        if (!t->name) { chc_type_destroy(t, al); return CHC_ERR_OOM; }
 +    }
 +    t->name_len = stored_len;
-
+ 
      *out = t;
      return CHC_OK;
  }
-
+ 
 +static int
 +chc__php_low_cardinality_error(const chc_type *nested, chc_err *err)
 +{
@@ -550,7 +1910,7 @@ index 42c52e6..86f07e7 100644
  chc_type_parse(const char *name, size_t name_len,
                 const chc_alloc *al, chc_type **out, chc_err *err)
  {
--    chc__lex lx = { name, name + name_len, {}, false };
+-    chc__lex lx = { name, name + name_len, {0}, false };
 -    int rc = chc__parse_type(&lx, al, name, name + name_len, 0, out, err);
 -    if (rc != CHC_OK) return rc;
 +    *out = NULL;
@@ -594,10 +1954,10 @@ index 42c52e6..86f07e7 100644
      }
      return CHC_OK;
  }
-@@ -1968,6 +2273,12 @@ chc__column_destroy(chc_column *c, const chc_alloc *al)
+@@ -2023,6 +2318,12 @@ chc__column_destroy(chc_column *c, const chc_alloc *al)
      al->free(al->ud, c, sizeof *c);
  }
-
+ 
 +void
 +chc_column_destroy(chc_column *c, const chc_alloc *al)
 +{
@@ -607,18 +1967,19 @@ index 42c52e6..86f07e7 100644
  int
  chc_column_validate(const chc_column *c, chc_err *err)
  {
-@@ -2069,9 +2380,7 @@ chc__col_read_fixed(chc_in *in, size_t elem_size, size_t n_rows,
+@@ -2125,10 +2426,8 @@ chc__col_read_fixed(chc_in *in, size_t elem_size, size_t n_rows,
              chc__column_destroy(c, al);
              return chc__err_set(err, CHC_ERR_PROTOCOL, "column size overflow");
          }
--        c->fixed.data = chc__alloc(al, nbytes, err);
--        if (!c->fixed.data) { chc__column_destroy(c, al); return CHC_ERR_OOM; }
--        int rc = chc__read_bytes(in, c->fixed.data, nbytes, err);
+-        void *p;
+-        int rc = chc__read_alloc(in, nbytes, 0, &p, err);
 +        int rc = chc__read_allocated(in, nbytes, &c->fixed.data, err);
          if (rc != CHC_OK) { chc__column_destroy(c, al); return rc; }
+-        c->fixed.data = p;
      }
      *out = c;
-@@ -2093,8 +2402,7 @@ chc__col_read_string(chc_in *in, size_t n_rows,
+     return CHC_OK;
+@@ -2149,8 +2448,7 @@ chc__col_read_string(chc_in *in, size_t n_rows,
          chc__column_destroy(c, al);
          return chc__err_set(err, CHC_ERR_PROTOCOL, "string column size overflow");
      }
@@ -628,7 +1989,7 @@ index 42c52e6..86f07e7 100644
      size_t cap = 256;
      size_t total = 0;
      c->str.data = chc__alloc(al, cap, err);
-@@ -2103,25 +2411,28 @@ chc__col_read_string(chc_in *in, size_t n_rows,
+@@ -2159,23 +2457,26 @@ chc__col_read_string(chc_in *in, size_t n_rows,
      for (size_t i = 0; i < n_rows; i++) {
          uint64_t len;
          int rc = chc__read_varuint(in, &len, err);
@@ -670,9 +2031,7 @@ index 42c52e6..86f07e7 100644
          c->str.offsets[i] = total;
      }
      *out = c;
-     return CHC_OK;
- }
-@@ -2392,6 +2703,9 @@ chc__col_read(chc_in *in, const chc_type *t,
+@@ -2449,6 +2750,9 @@ chc__col_read(chc_in *in, const chc_type *t,
      const chc_alloc *al = in->al;
      /* Tier 1 / FIXED scalar */
      size_t es = chc_type_elem_size(t);
@@ -680,32 +2039,33 @@ index 42c52e6..86f07e7 100644
 +        return chc__err_set(err, CHC_ERR_PROTOCOL,
 +            "FixedString(%zu) column with %zu rows exceeds the addressable size", es, n_rows);
      if (es) return chc__col_read_fixed(in, es, n_rows, out, err);
-
+ 
      switch (t->kind) {
-@@ -2410,9 +2724,9 @@ chc__col_read(chc_in *in, const chc_type *t,
+@@ -2465,10 +2769,10 @@ chc__col_read(chc_in *in, const chc_type *t,
          c->layout = CHC_COL_NULLABLE;
          c->n_rows = n_rows;
          if (n_rows) {
--            c->nullable.null_map = chc__alloc(al, n_rows, err);
--            if (!c->nullable.null_map) { chc__column_destroy(c, al); return CHC_ERR_OOM; }
--            int rc = chc__read_bytes(in, c->nullable.null_map, n_rows, err);
+-            void *p;
+-            int rc = chc__read_alloc(in, n_rows, 0, &p, err);
 +            void *null_map = NULL;
 +            int rc = chc__read_allocated(in, n_rows, &null_map, err);
 +            c->nullable.null_map = null_map;
              if (rc != CHC_OK) { chc__column_destroy(c, al); return rc; }
+-            c->nullable.null_map = p;
          }
          int rc = chc__col_read(in, t->children[0], n_rows, &c->nullable.inner, err);
-@@ -2441,13 +2755,26 @@ chc__col_read(chc_in *in, const chc_type *t,
+         if (rc != CHC_OK) { chc__column_destroy(c, al); return rc; }
+@@ -2490,13 +2794,26 @@ chc__col_read(chc_in *in, const chc_type *t,
                  chc__column_destroy(c, al);
                  return chc__err_set(err, CHC_ERR_PROTOCOL, "array offsets size overflow");
              }
--            c->array.offsets = chc__alloc(al, offs_bytes, err);
--            if (!c->array.offsets) { chc__column_destroy(c, al); return CHC_ERR_OOM; }
--            int rc = chc__read_bytes(in, c->array.offsets, offs_bytes, err);
+-            void *p;
+-            int rc = chc__read_alloc(in, offs_bytes, 0, &p, err);
 +            void *offsets = NULL;
 +            int rc = chc__read_allocated(in, offs_bytes, &offsets, err);
 +            c->array.offsets = offsets;
              if (rc != CHC_OK) { chc__column_destroy(c, al); return rc; }
+-            c->array.offsets = p;
              chc__swap_offsets(c->array.offsets, n_rows);
 +            if (CHC_PHP_COMPAT) {
 +                uint64_t previous = 0;
@@ -726,7 +2086,7 @@ index 42c52e6..86f07e7 100644
                  chc__column_destroy(c, al);
                  return chc__err_set(err, CHC_ERR_PROTOCOL,
                      "array nested length too large: %llu",
-@@ -2546,7 +2873,7 @@ chc__col_read(chc_in *in, const chc_type *t,
+@@ -2592,7 +2909,7 @@ chc__col_read(chc_in *in, const chc_type *t,
          uint64_t dict_n;
          rc = chc__read_u64_le(in, &dict_n, err);
          if (rc != CHC_OK) { chc__column_destroy(c, al); return rc; }
@@ -735,47 +2095,74 @@ index 42c52e6..86f07e7 100644
              chc__column_destroy(c, al);
              return chc__err_set(err, CHC_ERR_PROTOCOL,
                  "LowCardinality dictionary too large: %llu",
-@@ -2594,9 +2921,7 @@ chc__col_read(chc_in *in, const chc_type *t,
+@@ -2640,7 +2957,7 @@ chc__col_read(chc_in *in, const chc_type *t,
              chc__column_destroy(c, al);
              return chc__err_set(err, CHC_ERR_PROTOCOL, "LowCardinality keys size overflow");
          }
--        c->lc.keys = chc__alloc(al, keys_bytes, err);
--        if (!c->lc.keys) { chc__column_destroy(c, al); return CHC_ERR_OOM; }
--        rc = chc__read_bytes(in, c->lc.keys, keys_bytes, err);
+-        rc = chc__read_alloc(in, keys_bytes, 0, &c->lc.keys, err);
 +        rc = chc__read_allocated(in, keys_bytes, &c->lc.keys, err);
          if (rc != CHC_OK) { chc__column_destroy(c, al); return rc; }
          chc__swap_keys(c->lc.keys, n_rows, c->lc.key_size);
-
-@@ -2711,6 +3036,7 @@ chc__read_kinds(chc_in *in, const chc_type *t, uint8_t **out, size_t *out_len,
-
+ 
+@@ -2754,6 +3071,7 @@ chc__read_kinds(chc_in *in, const chc_type *t, uint8_t **out, size_t *out_len,
+ 
  struct chc_block {
      size_t        n_columns;
 +    size_t        allocated_columns;
      size_t        n_rows;
      bool          is_overflows;
      int32_t       bucket_num;
-@@ -2724,19 +3050,57 @@ void
+@@ -2763,43 +3081,61 @@ struct chc_block {
+     chc_column  **columns;
+ };
+ 
+-/* Per-column slices share one allocation starting at names */
+-typedef struct {
+-    size_t types, columns, name_lens, size;
+-} chc__block_layout;
+-
+-static size_t
+-chc__align_up(size_t n, size_t a)
+-{
+-    return (n + a - 1) / a * a;
+-}
+-
+-static chc__block_layout
+-chc__block_slices_layout(size_t cap)
+-{
+-    chc__block_layout l;
+-    l.types     = chc__align_up(cap * sizeof(char *), _Alignof(chc_type *));
+-    l.columns   = chc__align_up(l.types + cap * sizeof(chc_type *),
+-                                _Alignof(chc_column *));
+-    l.name_lens = chc__align_up(l.columns + cap * sizeof(chc_column *),
+-                                _Alignof(size_t));
+-    l.size      = l.name_lens + cap * sizeof(size_t);
+-    return l;
+-}
+-
+ void
  chc_block_destroy(chc_block *b, const chc_alloc *al)
  {
      if (!b) return;
 -    for (size_t i = 0; i < b->n_columns; i++) {
+-        if (b->names[i]) al->free(al->ud, b->names[i], b->name_lens[i] + 1);
+-        chc_type_destroy(b->types[i], al);
+-        chc__column_destroy(b->columns[i], al);
+-    }
+-    al->free(al->ud, b->names, chc__block_slices_layout(b->n_columns).size);
 +    for (size_t i = 0; i < b->allocated_columns; i++) {
-         if (b->names && b->names[i])
-             al->free(al->ud, b->names[i], b->name_lens[i] + 1);
-         if (b->types) chc_type_destroy(b->types[i], al);
-         if (b->columns) chc__column_destroy(b->columns[i], al);
-     }
--    al->free(al->ud, b->names,     b->n_columns * sizeof *b->names);
--    al->free(al->ud, b->name_lens, b->n_columns * sizeof *b->name_lens);
--    al->free(al->ud, b->types,     b->n_columns * sizeof *b->types);
--    al->free(al->ud, b->columns,   b->n_columns * sizeof *b->columns);
++        if (b->names && b->names[i])
++            al->free(al->ud, b->names[i], b->name_lens[i] + 1);
++        if (b->types) chc_type_destroy(b->types[i], al);
++        if (b->columns) chc__column_destroy(b->columns[i], al);
++    }
 +    al->free(al->ud, b->names,     b->allocated_columns * sizeof *b->names);
 +    al->free(al->ud, b->name_lens, b->allocated_columns * sizeof *b->name_lens);
 +    al->free(al->ud, b->types,     b->allocated_columns * sizeof *b->types);
 +    al->free(al->ud, b->columns,   b->allocated_columns * sizeof *b->columns);
      al->free(al->ud, b, sizeof *b);
  }
-
+ 
 +static int
 +chc__block_reserve_column(chc_block *b, size_t index, const chc_alloc *al, chc_err *err)
 +{
@@ -817,10 +2204,35 @@ index 42c52e6..86f07e7 100644
  size_t            chc_block_n_rows(const chc_block *b)    { return b ? b->n_rows : 0; }
  size_t            chc_block_n_columns(const chc_block *b) { return b ? b->n_columns : 0; }
  const char       *chc_block_column_name(const chc_block *b, size_t i, size_t *out_len) {
-@@ -2831,12 +3195,22 @@ chc__block_resume_in(chc_in *in, const chc_alloc *al,
+@@ -2814,24 +3150,6 @@ const chc_column *chc_block_column(const chc_block *b, size_t i)
+ bool              chc_block_is_overflows(const chc_block *b) { return b ? b->is_overflows : false; }
+ int32_t           chc_block_bucket_num(const chc_block *b)   { return b ? b->bucket_num : -1; }
+ 
+-static int
+-chc__block_alloc_columns(chc_block *b, const chc_alloc *al, size_t want, chc_err *err)
+-{
+-    chc__block_layout l = chc__block_slices_layout(want);
+-    char *base = chc__calloc(al, l.size, err);
+-    if (!base) return CHC_ERR_OOM;
+-    char        **names     = (char **)        base;
+-    chc_type    **types     = (chc_type **)   (base + l.types);
+-    chc_column  **columns   = (chc_column **) (base + l.columns);
+-    size_t       *name_lens = (size_t *)      (base + l.name_lens);
+-    b->names     = names;
+-    b->types     = types;
+-    b->columns   = columns;
+-    b->name_lens = name_lens;
+-    b->n_columns = want;
+-    return CHC_OK;
+-}
+-
+ /* Resumable block reader. Continues a (possibly partial) block parse across
+  * CHC_WOULD_BLOCK without re-parsing completed columns. Owns the `in`
+  * checkpoint/rewind at packet-start and per-column granularity.
+@@ -2913,22 +3231,29 @@ chc__block_resume_in(chc_in *in, const chc_alloc *al,
          rc = chc__read_varuint(in, &nrows, err);
          if (rc != CHC_OK) goto header_fail;
-
+ 
 -        if (ncols > CHC_MAX_NUM_COLUMNS) {
 +        if (CHC_PHP_COMPAT && (ncols > SIZE_MAX || nrows > SIZE_MAX)) {
 +            rc = chc__err_set(err, CHC_ERR_PROTOCOL,
@@ -842,32 +2254,28 @@ index 42c52e6..86f07e7 100644
              rc = chc__err_set(err, CHC_ERR_PROTOCOL,
                  "suspiciously many rows: %llu", (unsigned long long) nrows);
              goto header_fail;
-@@ -2844,15 +3218,6 @@ chc__block_resume_in(chc_in *in, const chc_alloc *al,
-
-         b->n_columns = (size_t) ncols;
-         b->n_rows    = (size_t) nrows;
+         }
+ 
+-        b->n_rows = (size_t) nrows;
 -        if (ncols) {
--            b->names     = chc__calloc(al, ncols * sizeof *b->names,     err);
--            b->name_lens = chc__calloc(al, ncols * sizeof *b->name_lens, err);
--            b->types     = chc__calloc(al, ncols * sizeof *b->types,     err);
--            b->columns   = chc__calloc(al, ncols * sizeof *b->columns,   err);
--            if (!b->names || !b->name_lens || !b->types || !b->columns) {
--                rc = CHC_ERR_OOM; goto header_fail;
--            }
+-            rc = chc__block_alloc_columns(b, al, (size_t) ncols, err);
+-            if (rc != CHC_OK) goto header_fail;
 -        }
-
++        b->n_columns = (size_t) ncols;
++        b->n_rows    = (size_t) nrows;
+ 
          /* Header fully parsed; commit the block and start at column 0. */
          *blk = b;
-@@ -2863,6 +3228,8 @@ chc__block_resume_in(chc_in *in, const chc_alloc *al,
+@@ -2939,6 +3264,8 @@ chc__block_resume_in(chc_in *in, const chc_alloc *al,
      for (size_t i = *next_col; i < b->n_columns; i++) {
          char *type_name; size_t type_len;
          uint8_t *kinds = NULL; size_t kinds_len = 0;
 +        rc = chc__block_reserve_column(b, i, al, err);
 +        if (rc != CHC_OK) goto col_fail;
-
+ 
          /* Checkpoint column start so a mid-column would-block rewinds here,
           * dropping completed columns' wire bytes on the caller's next submit. */
-@@ -2890,6 +3257,15 @@ chc__block_resume_in(chc_in *in, const chc_alloc *al,
+@@ -2966,6 +3293,15 @@ chc__block_resume_in(chc_in *in, const chc_alloc *al,
              const uint8_t *cursor = kinds;
              rc = kinds ? chc__col_read_kinds(in, b->types[i], nrows, &cursor, &b->columns[i], err)
                         : chc__col_read(in, b->types[i], nrows, &b->columns[i], err);
@@ -883,1150 +2291,8 @@ index 42c52e6..86f07e7 100644
              if (rc != CHC_OK) goto col_fail;
          }
          al->free(al->ud, kinds, kinds_len);
-@@ -2937,7 +3313,7 @@ int
- chc_block_read(chc_in *in, const chc_alloc *al,
-                const chc_block_opts *opts, chc_block **out, chc_err *err)
- {
--    chc_block_opts def = {};
-+    chc_block_opts def = {0};
-     if (!opts) opts = &def;
-     /* Snapshot to roll back resume's per-column checkpoint progress: this
-      * non-resuming entry is baseline (rewind to packet start), so a would-block
-@@ -3344,7 +3720,7 @@ chc__col_write(chc_io *io, const chc_column *c, const chc_type *t, chc_err *err)
-
-     case CHC_NOTHING:
-     case CHC_VOID: {
--        uint8_t zeros[256] = {};
-+        uint8_t zeros[256] = {0};
-         size_t left = c->n_rows;
-         while (left) {
-             size_t take = left < sizeof zeros ? left : sizeof zeros;
-@@ -3364,7 +3740,7 @@ chc_block_write_cols(chc_io *io, const chc_block_col *cols,
-                      size_t n_cols, size_t n_rows,
-                      const chc_block_opts *opts, chc_err *err)
- {
--    chc_block_opts def = {};
-+    chc_block_opts def = {0};
-     if (!opts) opts = &def;
-
-     if (opts->has_block_info) {
-@@ -3390,12 +3766,7 @@ chc_block_write_cols(chc_io *io, const chc_block_col *cols,
-         rc = chc__write_string(io, e->name, e->name_len, err);
-         if (rc != CHC_OK) return rc;
-
--        char tbuf[256];
--        size_t need = chc_type_format(e->type, tbuf, sizeof tbuf);
--        if (need >= sizeof tbuf)
--            return chc__err_set(err, CHC_ERR_USAGE,
--                "type name too long for inline buffer");
--        rc = chc__write_string(io, tbuf, need, err);
-+        rc = chc__write_string(io, e->type->name, e->type->name_len, err);
-         if (rc != CHC_OK) return rc;
-
-         if (opts->has_custom_serialization) {
-diff --git a/clickhouse-client.h b/clickhouse-client.h
-index a27b217..49c9fd4 100644
---- a/clickhouse-client.h
-+++ b/clickhouse-client.h
-@@ -26,8 +26,8 @@ extern "C" {
- /* Protocol revisions & feature gates are documented in the Native Protocol
-  * spec: clickhouse.com/docs/reference/interfaces/specs/NativeProtocol
-  *
-- * Oldest supported server is ClickHouse 23.3. Client advertises
-- * SPARSE_SERIALIZATION (54465). */
-+ * The default minimum is ClickHouse 23.3. Compatibility callers can opt into
-+ * legacy revision gates. The default advertised revision is 54465. */
- #define CHC_SERVER_MIN_REVISION 54462u
- #define CHC_CLIENT_REVISION     54465u
-
-@@ -49,6 +49,15 @@ typedef struct chc_client_opts {
-
-     /* Internal read buffer size. 0 = use CHC_READ_BUFFER (8 KiB). */
-     size_t read_buffer_bytes;
-+
-+    /* Compatibility overrides. Zero-initialized options retain upstream defaults. */
-+    uint64_t protocol_revision;     /* 0 = CHC_CLIENT_REVISION */
-+    bool skip_init_ping;
-+    bool allow_legacy_server;
-+    bool strings_have_lengths;
-+    size_t client_name_len, database_len, user_len, password_len;
-+    bool has_max_compression_chunk_size;
-+    size_t max_compression_chunk_size; /* explicit 0 = no configured cap */
- } chc_client_opts;
-
- typedef struct chc_server_info {
-@@ -58,7 +67,11 @@ typedef struct chc_server_info {
-     uint64_t version_major;
-     uint64_t version_minor;
-     uint64_t version_patch;
--    uint64_t revision;              /* min(CHC_CLIENT_REVISION, server revision) */
-+    uint64_t revision;              /* min(advertised revision, server revision) */
-+    uint64_t server_revision;       /* actual server revision, before negotiation */
-+    /* Untruncated strings owned by the client until close or timezone update. */
-+    char *full_name, *full_timezone, *full_display_name;
-+    size_t full_name_len, full_timezone_len, full_display_name_len;
- } chc_server_info;
-
- typedef struct chc_client chc_client;
-@@ -84,7 +97,8 @@ int  chc_client_send_query(chc_client *c,
-                            const char *query_id, size_t query_id_len,
-                            chc_err *err);
-
--/* Per-query setting. name / value are NUL-terminated. Flags layout per the
-+/* Per-query setting. name / value are NUL-terminated unless strings_have_lengths.
-+ * Flags layout per the
-  * Native Protocol spec (Query packet, settings entry); only the low two
-  * bits are assigned. */
- typedef struct chc_query_setting {
-@@ -92,10 +106,13 @@ typedef struct chc_query_setting {
-     const char *value;
-     bool        important;          /* flag bit 0 */
-     bool        custom;             /* flag bit 1 (user-defined "SET custom_*=...") */
-+    bool        strings_have_lengths;
-+    size_t      name_len, value_len;
- } chc_query_setting;
-
- /* Per-query parameter (substituted into `{name:Type}` placeholders in the
-- * SQL text). name / value are NUL-terminated. The wire-level flags byte is
-+ * SQL text). name / value are NUL-terminated unless strings_have_lengths.
-+ * The wire-level flags byte is
-  * always CUSTOM. The server parses value via Field::restoreFromDump, so
-  * callers must format value as a typed Field literal: e.g. `'hello'` for a
-  * String, `42` for an integer, `[1,2,3]` for an array. NULL is `'\\N'`.
-@@ -104,6 +121,8 @@ typedef struct chc_query_setting {
- typedef struct chc_query_param {
-     const char *name;
-     const char *value;
-+    bool        strings_have_lengths;
-+    size_t      name_len, value_len;
- } chc_query_param;
-
- typedef struct chc_query_opts {
-@@ -113,6 +132,7 @@ typedef struct chc_query_opts {
-     size_t                   n_settings;
-     const chc_query_param   *params;
-     size_t                   n_params;
-+    bool                     defer_data_terminator;
- } chc_query_opts;
-
- int  chc_client_send_query_ex(chc_client *c,
-@@ -194,6 +214,9 @@ void chc_packet_clear(chc_client *c, chc_packet *p);
-  * sent at the end of every SendQuery. */
- int  chc_client_send_data(chc_client *c, const chc_block_builder *bb,
-                           chc_err *err);
-+int  chc_client_send_data_named(chc_client *c, const chc_block_builder *bb,
-+                                const char *table_name, size_t table_name_len,
-+                                chc_err *err);
-
- int  chc_client_send_cancel(chc_client *c, chc_err *err);
- int  chc_client_send_ping(chc_client *c, chc_err *err);
-@@ -203,19 +226,36 @@ int  chc_client_send_ping(chc_client *c, chc_err *err);
- #include <stdlib.h>
- #include <string.h>
-
--/* Only gate above CHC_SERVER_MIN_REVISION, Progress omits total_bytes below
-- * it. TimezoneUpdate (54464) & sparse (54465) decode at any revision */
-+#define CHC__REV_TEMPORARY_TABLES 50264u
-+#define CHC__REV_TOTAL_ROWS_IN_PROGRESS 51554u
-+#define CHC__REV_BLOCK_INFO 51903u
-+#define CHC__REV_CLIENT_INFO 54032u
-+#define CHC__REV_SERVER_TIMEZONE 54058u
-+#define CHC__REV_QUOTA_KEY 54060u
-+#define CHC__REV_SERVER_DISPLAY_NAME 54372u
-+#define CHC__REV_VERSION_PATCH 54401u
-+#define CHC__REV_CLIENT_WRITE_INFO 54420u
-+#define CHC__REV_STRING_SETTINGS 54429u
-+#define CHC__REV_INTERSERVER_SECRET 54441u
-+#define CHC__REV_OPENTELEMETRY 54442u
-+#define CHC__REV_DISTRIBUTED_DEPTH 54448u
-+#define CHC__REV_INITIAL_QUERY_TIME 54449u
-+#define CHC__REV_PARALLEL_REPLICAS 54453u
-+#define CHC__REV_CUSTOM_SERIALIZATION 54454u
-+#define CHC__REV_ADDENDUM 54458u
-+#define CHC__REV_PARAMETERS 54459u
-+#define CHC__REV_PASSWORD_RULES 54461u
-+#define CHC__REV_NONCE 54462u
- #define CHC__REV_TOTAL_BYTES_IN_PROGRESS 54463u
-+#define CHC__REV_ELAPSED_NS_IN_PROGRESS 54460u
-
- /* Mirror ClickHouse DBMS_MAX_HELLO_STRING_SIZE & DBMS_MAX_PASSWORD_COMPLEXITY_RULES */
--#define CHC__MAX_HELLO_STRING   4096u
-+#ifndef CHC_MAX_HELLO_STRING_SIZE
-+#define CHC_MAX_HELLO_STRING_SIZE 4096u
-+#endif
-+#define CHC__MAX_HELLO_STRING CHC_MAX_HELLO_STRING_SIZE
- #define CHC__MAX_PASSWORD_RULES 256u
-
--static const chc_block_opts chc__tcp_block_opts = {
--    .has_block_info = true,
--    .has_custom_serialization = true,
--};
--
- /* Client → server packet kinds. */
- #define CHC__CLIENT_HELLO  0u
- #define CHC__CLIENT_QUERY  1u
-@@ -232,6 +272,12 @@ struct chc_client {
-     uint64_t         client_version_major;
-     uint64_t         client_version_minor;
-     uint64_t         client_version_patch;
-+    uint64_t         protocol_revision;
-+    bool             skip_init_ping;
-+    bool             allow_legacy_server;
-+    size_t           max_compression_chunk_size;
-+    char            *client_name;
-+    size_t           client_name_len;
-     chc_compression  compression;
-     const chc_codec *codec;
-
-@@ -298,19 +344,28 @@ chc__client_send_hello(chc_client *c, const chc_client_opts *opts, chc_err *err)
- {
-     int rc;
-     const char *name = opts->client_name ? opts->client_name : "clickhouse-c";
--    size_t name_len = strlen(name);
-+    size_t name_len = opts->strings_have_lengths && opts->client_name
-+        ? opts->client_name_len : strlen(name);
-     const char *db  = opts->database ? opts->database : "default";
-     const char *us  = opts->user     ? opts->user     : "default";
-     const char *pw  = opts->password ? opts->password : "";
-+    size_t db_len = opts->strings_have_lengths && opts->database ? opts->database_len : strlen(db);
-+    size_t us_len = opts->strings_have_lengths && opts->user ? opts->user_len : strlen(us);
-+    size_t pw_len = opts->strings_have_lengths && opts->password ? opts->password_len : strlen(pw);
-+    if (CHC_PHP_COMPAT && !c->client_name) {
-+        c->client_name = chc__strdup(c->al, name, name_len, err);
-+        if (!c->client_name) return CHC_ERR_OOM;
-+        c->client_name_len = name_len;
-+    }
-
-     if ((rc = chc__write_varuint(c->io, CHC__CLIENT_HELLO, err))) return rc;
-     if ((rc = chc__write_string (c->io, name, name_len, err)))   return rc;
-     if ((rc = chc__write_varuint(c->io, opts->client_version_major, err))) return rc;
-     if ((rc = chc__write_varuint(c->io, opts->client_version_minor, err))) return rc;
--    if ((rc = chc__write_varuint(c->io, CHC_CLIENT_REVISION, err))) return rc;
--    if ((rc = chc__write_string (c->io, db, strlen(db), err))) return rc;
--    if ((rc = chc__write_string (c->io, us, strlen(us), err))) return rc;
--    if ((rc = chc__write_string (c->io, pw, strlen(pw), err))) return rc;
-+    if ((rc = chc__write_varuint(c->io, c->protocol_revision, err))) return rc;
-+    if ((rc = chc__write_string (c->io, db, db_len, err))) return rc;
-+    if ((rc = chc__write_string (c->io, us, us_len, err))) return rc;
-+    if ((rc = chc__write_string (c->io, pw, pw_len, err))) return rc;
-     return CHC_OK;
- }
-
-@@ -321,7 +376,7 @@ chc__read_server_string(chc_in *in, char *dst, size_t cap, chc_err *err)
-     uint64_t len;
-     int rc = chc__read_varuint(in, &len, err);
-     if (rc != CHC_OK) return rc;
--    if (len > CHC__MAX_HELLO_STRING)
-+    if (len > CHC__MAX_HELLO_STRING || len >= SIZE_MAX)
-         return chc__err_set(err, CHC_ERR_PROTOCOL, "server string too long: %llu",
-                             (unsigned long long) len);
-     size_t n = len < cap ? (size_t) len : cap - 1;
-@@ -330,13 +385,50 @@ chc__read_server_string(chc_in *in, char *dst, size_t cap, chc_err *err)
-     return chc__skip_bytes(in, (size_t) len - n, err);
- }
-
-+static void
-+chc__server_info_free(chc_server_info *s, const chc_alloc *al)
-+{
-+    al->free(al->ud, s->full_name, s->full_name_len + 1);
-+    al->free(al->ud, s->full_timezone, s->full_timezone_len + 1);
-+    al->free(al->ud, s->full_display_name, s->full_display_name_len + 1);
-+    s->full_name = s->full_timezone = s->full_display_name = NULL;
-+    s->full_name_len = s->full_timezone_len = s->full_display_name_len = 0;
-+}
-+
-+/* Publish neither the full value nor its compatibility prefix until complete. */
-+static int
-+chc__read_server_string_full(chc_in *in, char *dst, size_t cap,
-+                             char **full, size_t *full_len, chc_err *err)
-+{
-+    uint64_t len;
-+    int rc = chc__read_varuint(in, &len, err);
-+    if (rc != CHC_OK) return rc;
-+    if (len > CHC__MAX_HELLO_STRING || len >= SIZE_MAX)
-+        return chc__err_set(err, CHC_ERR_PROTOCOL, "server string too long: %llu",
-+                            (unsigned long long) len);
-+    char *value = NULL;
-+    rc = chc__read_string_body(in, (size_t) len, &value, err);
-+    if (rc != CHC_OK) return rc;
-+    size_t n = len < cap ? (size_t) len : cap - 1;
-+    memcpy(dst, value, n);
-+    dst[n] = '\0';
-+    *full = value;
-+    *full_len = (size_t) len;
-+    return CHC_OK;
-+}
-+
- static void
- chc__client_setup(chc_client *c, const chc_client_opts *opts)
- {
-     c->client_version_major = opts->client_version_major;
-     c->client_version_minor = opts->client_version_minor;
-     c->client_version_patch = opts->client_version_patch;
--    c->server.revision = CHC_CLIENT_REVISION;
-+    c->protocol_revision = opts->protocol_revision ? opts->protocol_revision : CHC_CLIENT_REVISION;
-+    c->server.revision = c->protocol_revision;
-+    c->skip_init_ping = opts->skip_init_ping;
-+    c->allow_legacy_server = opts->allow_legacy_server;
-+    c->max_compression_chunk_size = opts->has_max_compression_chunk_size
-+        ? opts->max_compression_chunk_size : CHC_COMPRESS_MAX_CHUNK;
-     c->compression = opts->codec ? opts->compression : CHC_COMP_NONE;
-     c->codec       = opts->codec;
- }
-@@ -382,35 +474,52 @@ chc__client_recv_hello(chc_client *c, chc_exception **exc, chc_err *err)
-                             (unsigned long long) kind);
-
-     /* Commit only complete Hello, async handshake retries on WOULD_BLOCK */
--    chc_server_info s = {};
-+    chc_server_info s = {0};
-     uint64_t n_rules, nonce;
-     char rule[1];
--    if ((rc = chc__read_server_string(&c->in, s.name, sizeof s.name, err)) ||
-+    if ((rc = chc__read_server_string_full(&c->in, s.name, sizeof s.name,
-+                                           &s.full_name, &s.full_name_len, err)) ||
-         (rc = chc__read_varuint(&c->in, &s.version_major, err)) ||
-         (rc = chc__read_varuint(&c->in, &s.version_minor, err)) ||
-         (rc = chc__read_varuint(&c->in, &s.revision, err)))
--        return rc;
--    if (s.revision < CHC_SERVER_MIN_REVISION)
--        return chc__err_set(err, CHC_ERR_PROTOCOL,
-+        goto fail;
-+    s.server_revision = s.revision;
-+    if (!c->allow_legacy_server && s.revision < CHC_SERVER_MIN_REVISION) {
-+        rc = chc__err_set(err, CHC_ERR_PROTOCOL,
-                             "server revision %llu older than %u",
-                             (unsigned long long) s.revision, CHC_SERVER_MIN_REVISION);
--    if (s.revision > CHC_CLIENT_REVISION) s.revision = CHC_CLIENT_REVISION;
--
--    if ((rc = chc__read_server_string(&c->in, s.timezone, sizeof s.timezone, err)) ||
--        (rc = chc__read_server_string(&c->in, s.display_name, sizeof s.display_name, err)) ||
--        (rc = chc__read_varuint(&c->in, &s.version_patch, err)) ||
--        (rc = chc__read_varuint(&c->in, &n_rules, err)))
--        return rc;
--    if (n_rules > CHC__MAX_PASSWORD_RULES)
--        return chc__err_set(err, CHC_ERR_PROTOCOL, "too many password rules: %llu",
-+        goto fail;
-+    }
-+    if (s.revision > c->protocol_revision) s.revision = c->protocol_revision;
-+
-+    if (s.revision >= CHC__REV_SERVER_TIMEZONE &&
-+        (rc = chc__read_server_string_full(&c->in, s.timezone, sizeof s.timezone,
-+                                           &s.full_timezone, &s.full_timezone_len, err))) goto fail;
-+    if (s.revision >= CHC__REV_SERVER_DISPLAY_NAME &&
-+        (rc = chc__read_server_string_full(&c->in, s.display_name, sizeof s.display_name,
-+                                           &s.full_display_name, &s.full_display_name_len, err))) goto fail;
-+    if (s.revision >= CHC__REV_VERSION_PATCH &&
-+        (rc = chc__read_varuint(&c->in, &s.version_patch, err))) goto fail;
-+    if (s.revision >= CHC__REV_PASSWORD_RULES) {
-+        if ((rc = chc__read_varuint(&c->in, &n_rules, err))) goto fail;
-+        if (n_rules > CHC__MAX_PASSWORD_RULES) {
-+            rc = chc__err_set(err, CHC_ERR_PROTOCOL, "too many password rules: %llu",
-                             (unsigned long long) n_rules);
--    /* Pattern & message pairs, discarded */
--    for (uint64_t i = 0; i < 2 * n_rules; i++)
--        if ((rc = chc__read_server_string(&c->in, rule, sizeof rule, err))) return rc;
-+            goto fail;
-+        }
-+        /* Pattern & message pairs, discarded */
-+        for (uint64_t i = 0; i < 2 * n_rules; i++)
-+            if ((rc = chc__read_server_string(&c->in, rule, sizeof rule, err))) goto fail;
-+    }
-     /* Nonce only serves interserver secret */
--    if ((rc = chc__read_u64_le(&c->in, &nonce, err))) return rc;
-+    if (s.revision >= CHC__REV_NONCE &&
-+        (rc = chc__read_u64_le(&c->in, &nonce, err))) goto fail;
-+    chc__server_info_free(&c->server, c->al);
-     c->server = s;
-     return CHC_OK;
-+fail:
-+    chc__server_info_free(&s, c->al);
-+    return rc;
- }
-
- static int
-@@ -444,8 +553,10 @@ chc_client_init(chc_client **out, const chc_client_opts *opts,
-                 const chc_alloc *al, chc_io *io, chc_exception **exc,
-                 chc_err *err)
- {
--    chc_client_opts def_opts = {};
-+    chc_client_opts def_opts = {0};
-     if (!opts) opts = &def_opts;
-+    if (opts->protocol_revision > CHC_CLIENT_REVISION)
-+        return chc__err_set(err, CHC_ERR_USAGE, "unsupported client protocol revision");
-
-     chc_client *c = chc__calloc(al, sizeof *c, err);
-     if (!c) return CHC_ERR_OOM;
-@@ -463,8 +574,10 @@ chc_client_init(chc_client **out, const chc_client_opts *opts,
-     if (rc != CHC_OK) goto fail;
-
-     /* Addendum: send empty quota_key. */
--    rc = chc__write_string(c->io, "", 0, err);
--    if (rc != CHC_OK) goto fail;
-+    if (c->server.revision >= CHC__REV_ADDENDUM) {
-+        rc = chc__write_string(c->io, "", 0, err);
-+        if (rc != CHC_OK) goto fail;
-+    }
-
-     /* Probe Ping. Server-side late-stage rejections (eg invalid
-      * default_database in 24.x) only surface after the Addendum is read,
-@@ -472,15 +585,19 @@ chc_client_init(chc_client **out, const chc_client_opts *opts,
-      * caller's first query: caller's writes may hit ECONNRESET before the
-      * exception packet is read. The Ping forces a round-trip here so the
-      * exception is delivered at init time instead. */
--    rc = chc_client_send_ping(c, err);
--    if (rc != CHC_OK) goto fail;
--    rc = chc__recv_pong(c, exc, err);
--    if (rc != CHC_OK) goto fail;
-+    if (!c->skip_init_ping) {
-+        rc = chc_client_send_ping(c, err);
-+        if (rc != CHC_OK) goto fail;
-+        rc = chc__recv_pong(c, exc, err);
-+        if (rc != CHC_OK) goto fail;
-+    }
-
-     *out = c;
-     return CHC_OK;
-
- fail:
-+    al->free(al->ud, c->client_name, c->client_name_len + 1);
-+    chc__server_info_free(&c->server, al);
-     chc_in_free(&c->in);
-     al->free(al->ud, c, sizeof *c);
-     *out = NULL;
-@@ -492,6 +609,8 @@ chc_client_close(chc_client *c)
- {
-     if (!c) return;
-     chc__client_recv_state_free(c);
-+    c->al->free(c->al->ud, c->client_name, c->client_name_len + 1);
-+    chc__server_info_free(&c->server, c->al);
-     chc_in_free(&c->in);
-     c->al->free(c->al->ud, c, sizeof *c);
- }
-@@ -518,31 +637,74 @@ chc_client_send_cancel(chc_client *c, chc_err *err)
-  * both the uncompressed direct path and the compressed buffer-then-emit
-  * path. */
- static int
--chc__client_write_block_body(chc_io *sink, const chc_block_builder *bb,
-+chc__client_write_block_body(chc_client *c, chc_io *sink, const chc_block_builder *bb,
-                              chc_err *err)
- {
-     int rc;
--    if (bb) return chc_block_write(sink, bb, &chc__tcp_block_opts, err);
-+    chc_block_opts opts = {
-+        .has_block_info = c->server.revision >= CHC__REV_BLOCK_INFO,
-+        .has_custom_serialization = c->server.revision >= CHC__REV_CUSTOM_SERIALIZATION,
-+    };
-+    if (bb) return chc_block_write(sink, bb, &opts, err);
-
--    if ((rc = chc__write_block_info(sink, err))) return rc;
-+    if (opts.has_block_info && (rc = chc__write_block_info(sink, err))) return rc;
-     if ((rc = chc__write_varuint(sink, 0, err))) return rc;  /* n_cols */
-     if ((rc = chc__write_varuint(sink, 0, err))) return rc;  /* n_rows */
-     return CHC_OK;
- }
-
-+typedef struct {
-+    chc_io *destination;
-+    size_t used;
-+    uint8_t data[8192];
-+} chc__data_sink;
-+
-+static int
-+chc__data_sink_flush(chc__data_sink *sink, chc_err *err)
-+{
-+    if (!sink->used) return CHC_OK;
-+    int rc = chc__write_bytes(sink->destination, sink->data, sink->used, err);
-+    if (rc == CHC_OK) sink->used = 0;
-+    return rc;
-+}
-+
-+static int
-+chc__data_sink_write(void *ud, const void *data, size_t len, chc_err *err)
-+{
-+    chc__data_sink *sink = ud;
-+    if (len > sizeof sink->data - sink->used) {
-+        int rc = chc__data_sink_flush(sink, err);
-+        if (rc != CHC_OK) return rc;
-+        if (len > sizeof sink->data / 2)
-+            return chc__write_bytes(sink->destination, data, len, err);
-+    }
-+    if (len) memcpy(sink->data + sink->used, data, len);
-+    sink->used += len;
-+    return CHC_OK;
-+}
-+
- /* Write a Data packet. bb may be NULL for an empty (0 columns, 0 rows)
-  * block — the terminator the server uses to detect end-of-INSERT and
-  * end-of-query-text. */
- static int
--chc__client_write_data(chc_client *c, const chc_block_builder *bb, chc_err *err)
-+chc__client_write_data(chc_client *c, chc_io *io, const chc_block_builder *bb,
-+                        const char *table_name, size_t table_name_len, chc_err *err)
- {
-     int rc;
--    if ((rc = chc__write_varuint(c->io, CHC__CLIENT_DATA, err))) return rc;
--    /* Temporary table name (always empty from us). */
--    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;
-+    chc__data_sink buffered;
-+    buffered.destination = io;
-+    buffered.used = 0;
-+    chc_io buffered_io = {.ud = &buffered, .write = chc__data_sink_write};
-+    chc_io *sink = CHC_PHP_COMPAT && c->compression == CHC_COMP_NONE
-+        ? &buffered_io : io;
-+    if ((rc = chc__write_varuint(sink, CHC__CLIENT_DATA, err))) return rc;
-+    if (c->server.revision >= CHC__REV_TEMPORARY_TABLES &&
-+        (rc = chc__write_string(sink, table_name, table_name_len, err))) return rc;
-
-     if (c->compression == CHC_COMP_NONE) {
--        return chc__client_write_block_body(c->io, bb, err);
-+        rc = chc__client_write_block_body(c, sink, bb, err);
-+        if (rc == CHC_OK && CHC_PHP_COMPAT) rc = chc__data_sink_flush(&buffered, err);
-+        return rc;
-     }
-
-     if (!c->codec)
-@@ -552,10 +714,11 @@ chc__client_write_data(chc_client *c, const chc_block_builder *bb, chc_err *err)
-     chc__mem_sink ms;
-     chc_io sink_io;
-     chc__mem_sink_init(&ms, &sink_io, c->al);
--    rc = chc__client_write_block_body(&sink_io, bb, err);
-+    rc = chc__client_write_block_body(c, &sink_io, bb, err);
-     if (rc != CHC_OK) { chc__mem_sink_free(&ms); return rc; }
--    rc = chc__comp_emit_chunks(c->io, c->codec, c->compression,
--                               ms.buf, ms.len, c->al, err);
-+    rc = chc__comp_emit_chunks_sized(io, c->codec, c->compression,
-+                                     ms.buf, ms.len, c->max_compression_chunk_size,
-+                                     c->al, err);
-     chc__mem_sink_free(&ms);
-     return rc;
- }
-@@ -563,84 +726,125 @@ chc__client_write_data(chc_client *c, const chc_block_builder *bb, chc_err *err)
- int
- chc_client_send_data(chc_client *c, const chc_block_builder *bb, chc_err *err)
- {
--    return chc__client_write_data(c, bb, err);
-+    return chc__client_write_data(c, c->io, bb, "", 0, err);
- }
-
- int
--chc_client_send_query_ex(chc_client *c, const char *sql, size_t sql_len,
-+chc_client_send_data_named(chc_client *c, const chc_block_builder *bb,
-+                           const char *table_name, size_t table_name_len, chc_err *err)
-+{
-+    if (!c || (!table_name && table_name_len))
-+        return chc__err_set(err, CHC_ERR_USAGE, "invalid named Data arguments");
-+    if (table_name_len && c->server.revision < CHC__REV_TEMPORARY_TABLES)
-+        return chc__err_set(err, CHC_ERR_USAGE, "server does not support external tables");
-+    return chc__client_write_data(c, c->io, bb, table_name, table_name_len, err);
-+}
-+
-+static int
-+chc__client_write_query(chc_client *c, chc_io *sink, const char *sql, size_t sql_len,
-                          const chc_query_opts *opts, chc_err *err)
- {
--    chc_query_opts def = {};
-+    chc_query_opts def = {0};
-     if (!opts) opts = &def;
-+    if (opts->n_settings && c->server.revision < CHC__REV_STRING_SETTINGS)
-+        return chc__err_set(err, CHC_ERR_USAGE, "server does not support string query settings");
-
-     int rc;
--    if ((rc = chc__write_varuint(c->io, CHC__CLIENT_QUERY, err))) return rc;
--    if ((rc = chc__write_string (c->io, opts->query_id, opts->query_id_len, err))) return rc;
-+    if ((rc = chc__write_varuint(sink, CHC__CLIENT_QUERY, err))) return rc;
-+    if ((rc = chc__write_string (sink, opts->query_id, opts->query_id_len, err))) return rc;
-
-     /* ClientInfo. Body layout per the Native Protocol spec (Query packet).
-      * We send the minimum the server tolerates (initial fields blank,
-      * iface=TCP); only client_name identifies us. */
-     uint8_t query_kind = 1;       /* INITIAL_QUERY */
--    uint8_t z8[8] = {};
-+    uint8_t z8[8] = {0};
-     uint8_t iface_type = 1;       /* TCP */
-     uint8_t no_otel = 0;
--    if ((rc = chc__write_bytes (c->io, &query_kind, 1, err))) return rc;
--    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;  /* initial_user */
--    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;  /* initial_query_id */
--    if ((rc = chc__write_string(c->io, "[::ffff:127.0.0.1]:0", 20, err))) return rc;
--    if ((rc = chc__write_bytes (c->io, z8, 8, err))) return rc;  /* initial_query_start_time */
--    if ((rc = chc__write_bytes (c->io, &iface_type, 1, err))) return rc;
--    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;  /* os_user */
--    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;  /* client_hostname */
--    if ((rc = chc__write_string(c->io, "clickhouse-c client", 19, err))) return rc;
--    if ((rc = chc__write_varuint(c->io, c->client_version_major, err))) return rc;
--    if ((rc = chc__write_varuint(c->io, c->client_version_minor, err))) return rc;
--    if ((rc = chc__write_varuint(c->io, CHC_CLIENT_REVISION, err))) return rc;
--    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;  /* quota_key */
--    if ((rc = chc__write_varuint(c->io, 0, err))) return rc;     /* distributed_depth */
--    if ((rc = chc__write_varuint(c->io, c->client_version_patch, err))) return rc;
--    if ((rc = chc__write_bytes (c->io, &no_otel, 1, err))) return rc;
-+    if (c->server.revision >= CHC__REV_CLIENT_INFO) {
-+    if ((rc = chc__write_bytes (sink, &query_kind, 1, err))) return rc;
-+    if ((rc = chc__write_string(sink, "", 0, err))) return rc;  /* initial_user */
-+    if ((rc = chc__write_string(sink, "", 0, err))) return rc;  /* initial_query_id */
-+    if ((rc = chc__write_string(sink, "[::ffff:127.0.0.1]:0", 20, err))) return rc;
-+    if (c->server.revision >= CHC__REV_INITIAL_QUERY_TIME &&
-+        (rc = chc__write_bytes (sink, z8, 8, err))) return rc;
-+    if ((rc = chc__write_bytes (sink, &iface_type, 1, err))) return rc;
-+    if ((rc = chc__write_string(sink, "", 0, err))) return rc;  /* os_user */
-+    if ((rc = chc__write_string(sink, "", 0, err))) return rc;  /* client_hostname */
-+    if ((rc = chc__write_string(sink,
-+        c->client_name ? c->client_name : "clickhouse-c client",
-+        c->client_name ? c->client_name_len : 19, err))) return rc;
-+    if ((rc = chc__write_varuint(sink, c->client_version_major, err))) return rc;
-+    if ((rc = chc__write_varuint(sink, c->client_version_minor, err))) return rc;
-+    if ((rc = chc__write_varuint(sink, c->protocol_revision, err))) return rc;
-+    if (c->server.revision >= CHC__REV_QUOTA_KEY &&
-+        (rc = chc__write_string(sink, "", 0, err))) return rc;
-+    if (c->server.revision >= CHC__REV_DISTRIBUTED_DEPTH &&
-+        (rc = chc__write_varuint(sink, 0, err))) return rc;
-+    if (c->server.revision >= CHC__REV_VERSION_PATCH &&
-+        (rc = chc__write_varuint(sink, c->client_version_patch, err))) return rc;
-+    if (c->server.revision >= CHC__REV_OPENTELEMETRY &&
-+        (rc = chc__write_bytes (sink, &no_otel, 1, err))) return rc;
-     /* Parallel replicas: collaborate_with_initiator, count, number */
--    if ((rc = chc__write_varuint(c->io, 0, err))) return rc;
--    if ((rc = chc__write_varuint(c->io, 0, err))) return rc;
--    if ((rc = chc__write_varuint(c->io, 0, err))) return rc;
-+    if (c->server.revision >= CHC__REV_PARALLEL_REPLICAS) {
-+        if ((rc = chc__write_varuint(sink, 0, err))) return rc;
-+        if ((rc = chc__write_varuint(sink, 0, err))) return rc;
-+        if ((rc = chc__write_varuint(sink, 0, err))) return rc;
-+    }
-+    }
-
-     /* Per-query settings: name + varuint(flags) + value, repeated, then
-      * empty-string terminator. */
-     for (size_t i = 0; i < opts->n_settings; i++) {
-         const chc_query_setting *s = &opts->settings[i];
--        size_t nlen = s->name  ? strlen(s->name)  : 0;
--        size_t vlen = s->value ? strlen(s->value) : 0;
-+        size_t nlen = s->strings_have_lengths ? s->name_len : (s->name ? strlen(s->name) : 0);
-+        size_t vlen = s->strings_have_lengths ? s->value_len : (s->value ? strlen(s->value) : 0);
-         uint64_t flags = (s->important ? 1u : 0u) | (s->custom ? 2u : 0u);
--        if ((rc = chc__write_string (c->io, s->name,  nlen, err))) return rc;
--        if ((rc = chc__write_varuint(c->io, flags, err))) return rc;
--        if ((rc = chc__write_string (c->io, s->value, vlen, err))) return rc;
-+        if ((rc = chc__write_string (sink, s->name,  nlen, err))) return rc;
-+        if ((rc = chc__write_varuint(sink, flags, err))) return rc;
-+        if ((rc = chc__write_string (sink, s->value, vlen, err))) return rc;
-     }
--    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;
-+    if ((rc = chc__write_string(sink, "", 0, err))) return rc;
-
--    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;  /* interserver secret */
-+    if (c->server.revision >= CHC__REV_INTERSERVER_SECRET &&
-+        (rc = chc__write_string(sink, "", 0, err))) return rc;
-
-     /* Stages::Complete = 2. */
--    if ((rc = chc__write_varuint(c->io, 2, err))) return rc;
-+    if ((rc = chc__write_varuint(sink, 2, err))) return rc;
-     /* Compression state: 1 if enabled, 0 otherwise. */
--    if ((rc = chc__write_varuint(c->io,
-+    if ((rc = chc__write_varuint(sink,
-         c->compression != CHC_COMP_NONE ? 1u : 0u, err))) return rc;
-     /* Query text. */
--    if ((rc = chc__write_string(c->io, sql, sql_len, err))) return rc;
-+    if ((rc = chc__write_string(sink, sql, sql_len, err))) return rc;
-
-     /* Parameters: same shape as settings; flags always CUSTOM (bit 1). */
-+    if (c->server.revision >= CHC__REV_PARAMETERS) {
-     for (size_t i = 0; i < opts->n_params; i++) {
-         const chc_query_param *p = &opts->params[i];
--        size_t nlen = p->name  ? strlen(p->name)  : 0;
--        size_t vlen = p->value ? strlen(p->value) : 0;
--        if ((rc = chc__write_string (c->io, p->name,  nlen, err))) return rc;
--        if ((rc = chc__write_varuint(c->io, 2u, err))) return rc;
--        if ((rc = chc__write_string (c->io, p->value, vlen, err))) return rc;
-+        size_t nlen = p->strings_have_lengths ? p->name_len : (p->name ? strlen(p->name) : 0);
-+        size_t vlen = p->strings_have_lengths ? p->value_len : (p->value ? strlen(p->value) : 0);
-+        if ((rc = chc__write_string (sink, p->name,  nlen, err))) return rc;
-+        if ((rc = chc__write_varuint(sink, 2u, err))) return rc;
-+        if ((rc = chc__write_string (sink, p->value, vlen, err))) return rc;
-+    }
-+    if ((rc = chc__write_string(sink, "", 0, err))) return rc;
-     }
--    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;
-
-     /* Finalize: send an empty Data block as the query-text terminator. */
--    return chc__client_write_data(c, NULL, err);
-+    return opts->defer_data_terminator ? CHC_OK : chc__client_write_data(c, sink, NULL, "", 0, err);
-+}
-+
-+int
-+chc_client_send_query_ex(chc_client *c, const char *sql, size_t sql_len,
-+                         const chc_query_opts *opts, chc_err *err)
-+{
-+    if (!CHC_PHP_COMPAT) return chc__client_write_query(c, c->io, sql, sql_len, opts, err);
-+
-+    /* The Query and automatic Data terminator share the former C++ client's
-+     * flush boundary. The stack buffer never remains attached to the client. */
-+    chc__data_sink buffered = {.destination = c->io, .used = 0};
-+    chc_io sink = {.ud = &buffered, .write = chc__data_sink_write};
-+    int rc = chc__client_write_query(c, &sink, sql, sql_len, opts, err);
-+    return rc == CHC_OK ? chc__data_sink_flush(&buffered, err) : rc;
- }
-
- int
-@@ -778,6 +982,7 @@ chc__recv_block_compressed_resume(chc_client *c, const chc_block_opts *opts,
-         }
-         /* Complete frame committed (no rewind); push its decompressed bytes.
-          * chc_in_submit copies, so the next frame may reuse frame_buf. */
-+        if (!c->recv_decomp.frame_fill) continue;
-         rc = chc_in_submit(&c->recv_dec_in, c->recv_decomp.frame_buf,
-                            c->recv_decomp.frame_fill, err);
-         if (rc != CHC_OK) {
-@@ -803,7 +1008,11 @@ static int
- chc__recv_packet_resumable(chc_client *c, chc_packet *out, chc_err *err)
- {
-     bool ioless = c->in.io == NULL;
--    const chc_block_opts *opts = &chc__tcp_block_opts;
-+    chc_block_opts block_opts = {
-+        .has_block_info = c->server.revision >= CHC__REV_BLOCK_INFO,
-+        .has_custom_serialization = c->server.revision >= CHC__REV_CUSTOM_SERIALIZATION,
-+    };
-+    const chc_block_opts *opts = &block_opts;
-     int rc;
-     int is_log = 0;  /* LOG/PROFILE_EVENTS: never compressed */
-
-@@ -814,28 +1023,36 @@ chc__recv_packet_resumable(chc_client *c, chc_packet *out, chc_err *err)
-         uint64_t kind;
-         rc = chc__read_varuint(&c->in, &kind, err);
-         if (rc != CHC_OK) goto maybe_rewind;
-+        if (CHC_PHP_COMPAT && (kind == CHC_PKT_TOTALS || kind == CHC_PKT_EXTREMES))
-+            return chc__err_set(err, CHC_ERR_PROTOCOL, "unimplemented %llu", (unsigned long long) kind);
-
-         switch (kind) {
-         /* ---- control / non-block packets: parse inline ---- */
-         case CHC_PKT_EXCEPTION:
-             out->kind = CHC_PKT_EXCEPTION;
-             rc = chc__read_exception(c, &out->exception, err);  /* frees its partial on non-OK */
-+            if (CHC_PHP_COMPAT && rc != CHC_OK && rc != CHC_WOULD_BLOCK && rc != CHC_ERR_OOM)
-+                rc = chc__err_set(err, CHC_ERR_PROTOCOL,
-+                    "server reported an error, but the exception packet could not be decoded (error details lost)");
-             if (rc != CHC_OK) goto maybe_rewind;
-             goto control_done;
-
-         case CHC_PKT_PROGRESS:
-             out->kind = CHC_PKT_PROGRESS;
-             if ((rc = chc__read_varuint(&c->in, &out->progress.rows,       err)) ||
--                (rc = chc__read_varuint(&c->in, &out->progress.bytes,      err)) ||
--                (rc = chc__read_varuint(&c->in, &out->progress.total_rows, err)))
-+                (rc = chc__read_varuint(&c->in, &out->progress.bytes,      err)))
-                 goto maybe_rewind;
-+            if (c->server.revision >= CHC__REV_TOTAL_ROWS_IN_PROGRESS &&
-+                (rc = chc__read_varuint(&c->in, &out->progress.total_rows, err))) goto maybe_rewind;
-             if (c->server.revision >= CHC__REV_TOTAL_BYTES_IN_PROGRESS)
-                 if ((rc = chc__read_varuint(&c->in, &out->progress.total_bytes, err)))
-                     goto maybe_rewind;
--            if ((rc = chc__read_varuint(&c->in, &out->progress.written_rows,  err)) ||
--                (rc = chc__read_varuint(&c->in, &out->progress.written_bytes, err)) ||
--                (rc = chc__read_varuint(&c->in, &out->progress.elapsed_ns,    err)))
-+            if (c->server.revision >= CHC__REV_CLIENT_WRITE_INFO &&
-+                ((rc = chc__read_varuint(&c->in, &out->progress.written_rows,  err)) ||
-+                 (rc = chc__read_varuint(&c->in, &out->progress.written_bytes, err))))
-                 goto maybe_rewind;
-+            if (c->server.revision >= CHC__REV_ELAPSED_NS_IN_PROGRESS &&
-+                (rc = chc__read_varuint(&c->in, &out->progress.elapsed_ns, err))) goto maybe_rewind;
-             goto control_done;
-
-         case CHC_PKT_PONG:
-@@ -871,8 +1088,14 @@ chc__recv_packet_resumable(chc_client *c, chc_packet *out, chc_err *err)
-         /* Empty timezone means server default, as clickhouse-client treats it */
-         case CHC_PKT_TIMEZONE_UPDATE: {
-             out->kind = CHC_PKT_TIMEZONE_UPDATE;
--            char tz[sizeof c->server.timezone];
--            if ((rc = chc__read_server_string(&c->in, tz, sizeof tz, err))) goto maybe_rewind;
-+            char tz[sizeof c->server.timezone] = {0};
-+            char *full = NULL;
-+            size_t full_len = 0;
-+            if ((rc = chc__read_server_string_full(&c->in, tz, sizeof tz,
-+                                                   &full, &full_len, err))) goto maybe_rewind;
-+            c->al->free(c->al->ud, c->server.full_timezone, c->server.full_timezone_len + 1);
-+            c->server.full_timezone = full;
-+            c->server.full_timezone_len = full_len;
-             memcpy(c->server.timezone, tz, sizeof tz);
-             goto control_done;
-         }
-@@ -891,8 +1114,10 @@ chc__recv_packet_resumable(chc_client *c, chc_packet *out, chc_err *err)
-                                 (unsigned long long) kind);
-         }
-
--        rc = chc__recv_skip_lead_string(c, err);
--        if (rc != CHC_OK) goto maybe_rewind;
-+        if (c->server.revision >= CHC__REV_TEMPORARY_TABLES) {
-+            rc = chc__recv_skip_lead_string(c, err);
-+            if (rc != CHC_OK) goto maybe_rewind;
-+        }
-
-         /* Kind + leading string committed; resume owns the cursor from here.
-          * Do NOT rewind/reset on a mid-block would-block: resume re-parses only
-diff --git a/clickhouse-compression.h b/clickhouse-compression.h
-index 3d7a067..84f4f16 100644
---- a/clickhouse-compression.h
-+++ b/clickhouse-compression.h
-@@ -181,7 +181,7 @@ chc__city_hash128_with_seed(const char *s, size_t len, chc__u128 seed)
- {
-     if (len < 128) return chc__city_murmur(s, len, seed);
-
--    chc__u128 v = {}, w = {};
-+    chc__u128 v = {0}, w = {0};
-     uint64_t x = seed.a, y = seed.b;
-     uint64_t z = len * chc__city_k1;
-     v.a = chc__city_rotate(y ^ chc__city_k1, 49) * chc__city_k1 + chc__city_fetch64(s);
-@@ -262,7 +262,10 @@ chc_cityhash128(const void *data, size_t len,
- #define CHC__COMP_HEADER_BYTES 9u
-
- /* lz4-style fallback bound. */
--static size_t chc__comp_default_bound(size_t n) { return n + 256 + n / 255; }
-+static size_t chc__comp_default_bound(size_t n)
-+{
-+    return n > SIZE_MAX - 256 - n / 255 ? 0 : n + 256 + n / 255;
-+}
-
- /* Write one compressed frame to io. Caller has already supplied the
-  * codec for the chosen method. */
-@@ -274,6 +277,8 @@ chc__comp_emit_frame(chc_io *io, const chc_codec *codec, chc_compression m,
-     int rc;
-     uint8_t method;
-     size_t bound;
-+    if (src_len > UINT32_MAX)
-+        return chc__err_set(err, CHC_ERR_USAGE, "compression frame exceeds wire size");
-     switch (m) {
-     case CHC_COMP_LZ4:
-         method = CHC__COMP_LZ4;
-@@ -289,6 +294,8 @@ chc__comp_emit_frame(chc_io *io, const chc_codec *codec, chc_compression m,
-         return chc__err_set(err, CHC_ERR_USAGE,
-                             "chc__comp_emit_frame: unsupported method");
-     }
-+    if (!bound || bound > SIZE_MAX - CHC__COMP_HEADER_BYTES)
-+        return chc__err_set(err, CHC_ERR_OOM, "compression buffer size overflow");
-     size_t buf_cap = CHC__COMP_HEADER_BYTES + bound;
-     uint8_t *buf = chc__alloc(al, buf_cap, err);
-     if (!buf) return CHC_ERR_OOM;
-@@ -306,6 +313,10 @@ chc__comp_emit_frame(chc_io *io, const chc_codec *codec, chc_compression m,
-                                   &comp_sz, err);
-     }
-     if (rc != CHC_OK) { al->free(al->ud, buf, buf_cap); return rc; }
-+    if (comp_sz > UINT32_MAX - CHC__COMP_HEADER_BYTES || comp_sz > bound) {
-+        al->free(al->ud, buf, buf_cap);
-+        return chc__err_set(err, CHC_ERR_USAGE, "compressed frame exceeds wire size");
-+    }
-
-     uint32_t comp_with_hdr = (uint32_t) (comp_sz + CHC__COMP_HEADER_BYTES);
-     uint32_t orig = (uint32_t) src_len;
-@@ -377,15 +388,14 @@ chc__mem_sink_free(chc__mem_sink *s)
-
- /* Emit a buffered block as one or more compressed frames to io. */
- static int
--chc__comp_emit_chunks(chc_io *io, const chc_codec *codec, chc_compression m,
--                      const void *src, size_t src_len,
-+chc__comp_emit_chunks_sized(chc_io *io, const chc_codec *codec, chc_compression m,
-+                      const void *src, size_t src_len, size_t max_chunk,
-                       const chc_alloc *al, chc_err *err)
- {
-     const uint8_t *p = src;
-     size_t left = src_len;
-     while (left) {
--        size_t take = left > CHC_COMPRESS_MAX_CHUNK
--                          ? CHC_COMPRESS_MAX_CHUNK : left;
-+        size_t take = max_chunk && left > max_chunk ? max_chunk : left;
-         int rc = chc__comp_emit_frame(io, codec, m, p, take, al, err);
-         if (rc != CHC_OK) return rc;
-         p    += take;
-@@ -394,6 +404,15 @@ chc__comp_emit_chunks(chc_io *io, const chc_codec *codec, chc_compression m,
-     return CHC_OK;
- }
-
-+CHC_MAYBE_UNUSED static int
-+chc__comp_emit_chunks(chc_io *io, const chc_codec *codec, chc_compression m,
-+                      const void *src, size_t src_len,
-+                      const chc_alloc *al, chc_err *err)
-+{
-+    return chc__comp_emit_chunks_sized(io, codec, m, src, src_len,
-+                                      CHC_COMPRESS_MAX_CHUNK, al, err);
-+}
-+
- /* ---------- decompression side ---------- */
-
- /* Adapter chc_io that produces decompressed bytes from a compressed
-@@ -422,6 +441,8 @@ chc__decomp_read_frame(chc__decomp_src *s, chc_err *err)
-     rc = chc__read_bytes(s->raw, header, CHC__COMP_HEADER_BYTES, err);
-     if (rc) return rc;
-     uint8_t method = header[0];
-+    if (CHC_PHP_COMPAT && method != CHC__COMP_LZ4 && method != CHC__COMP_ZSTD)
-+        return chc__err_set(err, CHC_ERR_PROTOCOL, "unsupported compression method %u", method);
-     uint32_t comp_with_hdr, orig;
-     memcpy(&comp_with_hdr, header + 1, sizeof comp_with_hdr);
-     memcpy(&orig, header + 5, sizeof orig);
-@@ -429,34 +450,51 @@ chc__decomp_read_frame(chc__decomp_src *s, chc_err *err)
-     orig = chc__bswap32(orig);
-     if (comp_with_hdr < CHC__COMP_HEADER_BYTES)
-         return chc__err_set(err, CHC_ERR_PROTOCOL,
--            "compressed frame too short: %u", comp_with_hdr);
-+            CHC_PHP_COMPAT ? "compressed block size %u is smaller than header, data is likely corrupted"
-+                           : "compressed frame too short: %u", comp_with_hdr);
-     if (comp_with_hdr > 0x40000000u)
-         return chc__err_set(err, CHC_ERR_PROTOCOL,
--            "compressed frame oversized: %u", comp_with_hdr);
-+            CHC_PHP_COMPAT ? "compressed block size %u exceeds maximum allowed, data is likely corrupted"
-+                           : "compressed frame oversized: %u", comp_with_hdr);
-+    if (CHC_PHP_COMPAT && orig > 0x40000000u)
-+        return chc__err_set(err, CHC_ERR_PROTOCOL,
-+            "decompressed block size %u exceeds maximum allowed, data is likely corrupted", orig);
-     /* LZ4 API sizes are int; reject dst outside domain before (int)
-      * narrowing in codec adapter. src side bounded by frame cap above */
-     if (method == CHC__COMP_LZ4 && orig > (uint32_t) INT_MAX)
-         return chc__err_set(err, CHC_ERR_PROTOCOL,
-             "LZ4 original size oversized: %u", orig);
-+    /* No frame decompresses past its codec's best ratio: LZ4 emits at most
-+     * 255 bytes per input byte, and every ZSTD block spends at least three
-+     * header bytes on at most 128 KiB. Reject a larger declared size before
-+     * reserving the output buffer for it. */
-+    if (CHC_PHP_COMPAT) {
-+        uint64_t body = comp_with_hdr - CHC__COMP_HEADER_BYTES;
-+        uint64_t bound = method == CHC__COMP_LZ4 ? body * 255 + 64 : (body / 3 + 1) * 131072;
-+        if (orig > bound)
-+            return chc__err_set(err, CHC_ERR_PROTOCOL,
-+                "decompressed block size %u exceeds what %u compressed bytes can hold, data is likely corrupted",
-+                orig, comp_with_hdr);
-+    }
-
-     size_t payload = comp_with_hdr - CHC__COMP_HEADER_BYTES;
-     /* Capture the bytes hashed: header (9B) + payload. */
--    if (comp_with_hdr > s->comp_cap) {
-+    if (CHC__COMP_HEADER_BYTES > s->comp_cap) {
-         uint8_t *nb = chc__realloc(s->al, s->comp_buf, s->comp_cap,
--                                   comp_with_hdr, err);
-+                                   CHC__COMP_HEADER_BYTES, err);
-         if (!nb) return CHC_ERR_OOM;
--        s->comp_buf = nb; s->comp_cap = comp_with_hdr;
-+        s->comp_buf = nb; s->comp_cap = CHC__COMP_HEADER_BYTES;
-     }
-     memcpy(s->comp_buf, header, CHC__COMP_HEADER_BYTES);
--    rc = chc__read_bytes(s->raw, s->comp_buf + CHC__COMP_HEADER_BYTES,
--                         payload, err);
-+    rc = chc__read_growing(s->raw, &s->comp_buf, &s->comp_cap,
-+                           CHC__COMP_HEADER_BYTES, comp_with_hdr, 4u << 20, false, err);
-     if (rc) return rc;
-
-     uint64_t got_lo, got_hi;
-     chc_cityhash128(s->comp_buf, comp_with_hdr, &got_lo, &got_hi);
-     if (got_lo != lo || got_hi != hi)
-         return chc__err_set(err, CHC_ERR_PROTOCOL,
--            "compressed frame hash mismatch");
-+            CHC_PHP_COMPAT ? "data was corrupted" : "compressed frame hash mismatch");
-
-     if (orig > s->frame_cap) {
-         uint8_t *nb = chc__realloc(s->al, s->frame_buf, s->frame_cap,
-@@ -464,6 +502,8 @@ chc__decomp_read_frame(chc__decomp_src *s, chc_err *err)
-         if (!nb) return CHC_ERR_OOM;
-         s->frame_buf = nb; s->frame_cap = orig;
-     }
-+    uint8_t empty_output = 0;
-+    void *output = orig ? (void *) s->frame_buf : (void *) &empty_output;
-     switch (method) {
-     case CHC__COMP_LZ4:
-         if (!s->codec || !s->codec->lz4_decompress)
-@@ -471,7 +511,7 @@ chc__decomp_read_frame(chc__decomp_src *s, chc_err *err)
-                 "LZ4 frame received but no codec configured");
-         rc = s->codec->lz4_decompress(s->codec->ud,
-             s->comp_buf + CHC__COMP_HEADER_BYTES, payload,
--            s->frame_buf, orig, err);
-+            output, orig, err);
-         if (rc) return rc;
-         break;
-     case CHC__COMP_ZSTD:
-@@ -480,12 +520,13 @@ chc__decomp_read_frame(chc__decomp_src *s, chc_err *err)
-                 "ZSTD frame received but no codec configured");
-         rc = s->codec->zstd_decompress(s->codec->ud,
-             s->comp_buf + CHC__COMP_HEADER_BYTES, payload,
--            s->frame_buf, orig, err);
-+            output, orig, err);
-         if (rc) return rc;
-         break;
-     default:
-         return chc__err_set(err, CHC_ERR_PROTOCOL,
--            "unknown compression method 0x%02x", method);
-+            CHC_PHP_COMPAT ? "unsupported compression method %u"
-+                           : "unknown compression method 0x%02x", method);
-     }
-     s->frame_pos = 0;
-     s->frame_fill = orig;
-@@ -497,7 +538,8 @@ chc__decomp_io_read(void *ud, void *buf, size_t len, size_t *out_n,
-                     chc_err *err)
- {
-     chc__decomp_src *s = ud;
--    if (s->frame_pos == s->frame_fill) {
-+    if (!len) { *out_n = 0; return CHC_OK; }
-+    while (s->frame_pos == s->frame_fill) {
-         int rc = chc__decomp_read_frame(s, err);
-         if (rc) { *out_n = 0; return rc; }
-     }
-@@ -558,14 +600,20 @@ chc__lz4_decompress(void *ud, const void *src, size_t src_len,
-     (void) ud;
-     int n = LZ4_decompress_safe((const char *) src, (char *) dst,
-                                 (int) src_len, (int) original);
-+    if (n < 0 && CHC_PHP_COMPAT)
-+        return chc__err_set(err, CHC_ERR_PROTOCOL, "can't decompress LZ4-encoded data");
-     if (n < 0 || (size_t) n != original)
-         return chc__err_set(err, CHC_ERR_PROTOCOL,
--                            "LZ4_decompress_safe rc=%d, expected %zu",
-+                            CHC_PHP_COMPAT ? "LZ4-encoded block decompressed to %d bytes, expected %zu"
-+                                           : "LZ4_decompress_safe rc=%d, expected %zu",
-                             n, original);
-     return CHC_OK;
- }
-
--static size_t chc__lz4_bound(size_t n) { return (size_t) LZ4_compressBound((int) n); }
-+static size_t chc__lz4_bound(size_t n)
-+{
-+    return n > (size_t) LZ4_MAX_INPUT_SIZE ? 0 : (size_t) LZ4_compressBound((int) n);
-+}
-
- void
- chc_lz4_codec_init(chc_codec *out)
-@@ -586,12 +634,16 @@ chc_lz4_codec_init(chc_codec *out)
-
- #include <zstd.h>
-
-+#ifndef CHC_ZSTD_COMPRESSION_LEVEL
-+#define CHC_ZSTD_COMPRESSION_LEVEL ZSTD_CLEVEL_DEFAULT
-+#endif
-+
- static int
- chc__zstd_compress(void *ud, const void *src, size_t src_len,
-                    void *dst, size_t dst_cap, size_t *dst_n, chc_err *err)
- {
-     (void) ud;
--    size_t n = ZSTD_compress(dst, dst_cap, src, src_len, ZSTD_CLEVEL_DEFAULT);
-+    size_t n = ZSTD_compress(dst, dst_cap, src, src_len, CHC_ZSTD_COMPRESSION_LEVEL);
-     if (ZSTD_isError(n))
-         return chc__err_set(err, CHC_ERR_OOM,
-                             "ZSTD_compress failed: %s", ZSTD_getErrorName(n));
-@@ -607,10 +659,12 @@ chc__zstd_decompress(void *ud, const void *src, size_t src_len,
-     size_t n = ZSTD_decompress(dst, original, src, src_len);
-     if (ZSTD_isError(n))
-         return chc__err_set(err, CHC_ERR_PROTOCOL,
--                            "ZSTD_decompress failed: %s", ZSTD_getErrorName(n));
-+                            CHC_PHP_COMPAT ? "can't decompress ZSTD-encoded data, ZSTD error: %s"
-+                                           : "ZSTD_decompress failed: %s", ZSTD_getErrorName(n));
-     if (n != original)
-         return chc__err_set(err, CHC_ERR_PROTOCOL,
--                            "ZSTD_decompress produced %zu bytes, expected %zu",
-+                            CHC_PHP_COMPAT ? "ZSTD-encoded block decompressed to %zu bytes, expected %zu"
-+                                           : "ZSTD_decompress produced %zu bytes, expected %zu",
-                             n, original);
-     return CHC_OK;
- }
-diff --git a/clickhouse-async.h b/clickhouse-async.h
-index 4b72143..b045271 100644
---- a/clickhouse-async.h
-+++ b/clickhouse-async.h
-@@ -104,26 +104,29 @@ struct chc_async_client {
-     char *database;
-     char *user;
-     char *password;
-+    size_t client_name_len, database_len, user_len, password_len;
- };
-
- static char *
--chc__async_dup(const chc_alloc *al, const char *s, chc_err *err)
-+chc__async_dup(const chc_alloc *al, const char *s, size_t len, chc_err *err)
- {
--    return s ? chc__strdup(al, s, strlen(s), err) : NULL;
-+    return s ? chc__strdup(al, s, len, err) : NULL;
- }
-
- static void
--chc__async_free_str(const chc_alloc *al, char *s)
-+chc__async_free_str(const chc_alloc *al, char *s, size_t len)
- {
--    if (s) al->free(al->ud, s, strlen(s) + 1);
-+    if (s) al->free(al->ud, s, len + 1);
- }
-
- int
- chc_async_client_init(chc_async_client **out, const chc_client_opts *opts,
-                       const chc_alloc *al, chc_err *err)
- {
--    chc_client_opts def_opts = {};
-+    chc_client_opts def_opts = {0};
-     if (!opts) opts = &def_opts;
-+    if (opts->protocol_revision > CHC_CLIENT_REVISION)
-+        return chc__err_set(err, CHC_ERR_USAGE, "unsupported client protocol revision");
-
-     chc_async_client *c = chc__calloc(al, sizeof *c, err);
-     if (!c) return CHC_ERR_OOM;
-@@ -138,10 +141,14 @@ chc_async_client_init(chc_async_client **out, const chc_client_opts *opts,
-     if (rc != CHC_OK) { al->free(al->ud, c, sizeof *c); return rc; }
-
-     /* Own strings used after init. */
--    if ((opts->client_name && !(c->client_name = chc__async_dup(al, opts->client_name, err))) ||
--        (opts->database    && !(c->database    = chc__async_dup(al, opts->database,    err))) ||
--        (opts->user        && !(c->user        = chc__async_dup(al, opts->user,        err))) ||
--        (opts->password    && !(c->password    = chc__async_dup(al, opts->password,    err)))) {
-+    c->client_name_len = opts->strings_have_lengths ? opts->client_name_len : (opts->client_name ? strlen(opts->client_name) : 0);
-+    c->database_len = opts->strings_have_lengths ? opts->database_len : (opts->database ? strlen(opts->database) : 0);
-+    c->user_len = opts->strings_have_lengths ? opts->user_len : (opts->user ? strlen(opts->user) : 0);
-+    c->password_len = opts->strings_have_lengths ? opts->password_len : (opts->password ? strlen(opts->password) : 0);
-+    if ((opts->client_name && !(c->client_name = chc__async_dup(al, opts->client_name, c->client_name_len, err))) ||
-+        (opts->database    && !(c->database    = chc__async_dup(al, opts->database, c->database_len, err))) ||
-+        (opts->user        && !(c->user        = chc__async_dup(al, opts->user, c->user_len, err))) ||
-+        (opts->password    && !(c->password    = chc__async_dup(al, opts->password, c->password_len, err)))) {
-         chc_async_client_free(c);
-         return CHC_ERR_OOM;
-     }
-@@ -157,12 +164,14 @@ chc_async_client_free(chc_async_client *c)
-     if (!c) return;
-     const chc_alloc *al = c->cli.al;
-     chc__client_recv_state_free(&c->cli);
-+    al->free(al->ud, c->cli.client_name, c->cli.client_name_len + 1);
-+    chc__server_info_free(&c->cli.server, al);
-     chc_in_free(&c->cli.in);
-     chc__mem_sink_free(&c->out);
--    chc__async_free_str(al, c->client_name);
--    chc__async_free_str(al, c->database);
--    chc__async_free_str(al, c->user);
--    chc__async_free_str(al, c->password);
-+    chc__async_free_str(al, c->client_name, c->client_name_len);
-+    chc__async_free_str(al, c->database, c->database_len);
-+    chc__async_free_str(al, c->user, c->user_len);
-+    chc__async_free_str(al, c->password, c->password_len);
-     al->free(al->ud, c, sizeof *c);
- }
-
-@@ -210,6 +219,11 @@ chc_async_handshake(chc_async_client *c, chc_exception **exc, chc_err *err)
-                 .database = c->database,
-                 .user = c->user,
-                 .password = c->password,
-+                .strings_have_lengths = true,
-+                .client_name_len = c->client_name_len,
-+                .database_len = c->database_len,
-+                .user_len = c->user_len,
-+                .password_len = c->password_len,
-             };
-             rc = chc__client_send_hello(cli, &o, err);
-             if (rc != CHC_OK) return rc;
-@@ -227,8 +241,14 @@ chc_async_handshake(chc_async_client *c, chc_exception **exc, chc_err *err)
-             continue;
-
-         case CHC__HS_POST_HELLO:
--            rc = chc__write_string(cli->io, "", 0, err);  /* quota_key */
--            if (rc != CHC_OK) return rc;
-+            if (cli->server.revision >= CHC__REV_ADDENDUM) {
-+                rc = chc__write_string(cli->io, "", 0, err);  /* quota_key */
-+                if (rc != CHC_OK) return rc;
-+            }
-+            if (cli->skip_init_ping) {
-+                c->hs_phase = CHC__HS_DONE;
-+                continue;
-+            }
-             rc = chc_client_send_ping(cli, err);
-             if (rc != CHC_OK) return rc;
-             c->hs_phase = CHC__HS_RECV_PONG;
 diff --git a/test.sh b/test.sh
-index 9165933..85539a0 100755
+index f6347b7..2565b11 100755
 --- a/test.sh
 +++ b/test.sh
 @@ -45,6 +45,7 @@ run_one() {
@@ -2038,13 +2304,13 @@ index 9165933..85539a0 100755
      [[ $name == compression_errors ]] && libs+=(-llz4 -lzstd)
      [[ $name == client_errors ]] && libs+=(-llz4)
 diff --git a/test/test_client_errors.c b/test/test_client_errors.c
-index 2fc2bd1..db61445 100644
+index 6e22825..9399822 100644
 --- a/test/test_client_errors.c
 +++ b/test/test_client_errors.c
-@@ -730,6 +730,7 @@ test_progress_timezone(void)
+@@ -736,6 +736,7 @@ test_progress_timezone(void)
          CHECK(recv_bytewise(&c, &b, &fed, &pkt, &err) == CHC_OK);
          CHECK(strcmp(c.server.timezone, "Europe/Paris") == 0);
-
+ 
 +        chc__server_info_free(&c.server, &al);
          chc__client_recv_state_free(&c);
          chc_in_free(&c.in);
@@ -2055,7 +2321,7 @@ index b72f662..4a07916 100644
 +++ b/test/test_client_tcp.c
 @@ -74,7 +74,8 @@ typedef struct {
  } test_conn;
-
+ 
  static int
 -open_conn_compressed(test_conn *t, chc_compression comp, chc_err *err)
 +open_conn_options(test_conn *t, chc_compression comp,
@@ -2074,7 +2340,7 @@ index b72f662..4a07916 100644
 @@ -102,6 +104,12 @@ open_conn_compressed(test_conn *t, chc_compression comp, chc_err *err)
      return rc;
  }
-
+ 
 +static int
 +open_conn_compressed(test_conn *t, chc_compression comp, chc_err *err)
 +{
@@ -2087,7 +2353,7 @@ index b72f662..4a07916 100644
 @@ -1151,6 +1159,69 @@ test_cityhash_known_vector(void)
      CHECK(hi == 0x3dae10d6a77e0432ULL);
  }
-
+ 
 +static void
 +test_external_data_compat(chc_compression compression, size_t chunk_size)
 +{
@@ -2163,71 +2429,12 @@ index b72f662..4a07916 100644
 +    test_external_data_compat(CHC_COMP_LZ4, 0);
 +    test_external_data_compat(CHC_COMP_ZSTD, 64);
 +    test_external_data_compat(CHC_COMP_ZSTD, 0);
-
+ 
      stop_server();
-
-diff --git a/test/test_wire_errors.c b/test/test_wire_errors.c
-index 00882e9..c099c8a 100644
---- a/test/test_wire_errors.c
-+++ b/test/test_wire_errors.c
-@@ -660,15 +660,15 @@ test_read_oom_sweep(void)
- }
-
- static void
--test_block_write_rejects(void)
-+test_block_write_long_type(void)
- {
--    current_test = "block_write_rejects";
-+    current_test = "block_write_long_type";
-     chc_alloc al = chc_alloc_stdlib();
-     test_mem_sink sink;
-     chc_io io;
-     chc_err err = {};
-
--    /* A type name too long to stage in the inline buffer. */
-+    /* Valid type names retain their full spelling beyond 255 bytes. */
-     char deep[600];
-     size_t levels = 60, n = 0;
-     for (size_t i = 0; i < levels; i++) n += (size_t) sprintf(deep + n, "Array(");
-@@ -678,12 +678,23 @@ test_block_write_rejects(void)
-
-     chc_type *t = type_of(&al, deep);
-     if (t) {
--        uint64_t offs[1] = { 0 };
-         chc_column leaf = chc_build_fixed(NULL, 4, 0);
--        chc_column arr = chc_build_array(offs, 1, &leaf);
-+        chc_column arr = chc_build_array(NULL, 0, &leaf);
-         chc_block_col col = { .name = "c", .name_len = 1, .type = t, .col = &arr };
-         test_mem_sink_init(&sink, &io);
--        CHECK(chc_block_write_cols(&io, &col, 1, 1, NULL, &err) == CHC_ERR_USAGE);
-+        CHECK(chc_block_write_cols(&io, &col, 1, 0, NULL, &err) == CHC_OK);
-+        test_mem_src src;
-+        chc_io input;
-+        test_mem_src_init(&src, &input, sink.data, sink.len);
-+        chc_block_opts opts = {0};
-+        chc_block *block = NULL;
-+        CHECK(test_block_read_io(&input, &al, &opts, &block, &err) == CHC_OK);
-+        if (block) {
-+            char actual[sizeof deep];
-+            CHECK(chc_type_format(chc_block_column_type(block, 0), actual, sizeof actual) == n);
-+            CHECK(memcmp(actual, deep, n) == 0);
-+        }
-+        chc_block_destroy(block, &al);
-         test_mem_sink_free(&sink);
-         chc_type_destroy(t, &al);
-     }
-@@ -703,7 +714,7 @@ main(void)
-     test_write_mismatch();
-     test_write_failure_sweep();
-     test_read_oom_sweep();
--    test_block_write_rejects();
-+    test_block_write_long_type();
-
-     if (fail_count) {
-         fprintf(stderr, "%d failure(s)\n", fail_count);
+ 
 diff --git a/test/test_php_compat.c b/test/test_php_compat.c
 new file mode 100644
-index 0000000..e66db43
+index 0000000..d920155
 --- /dev/null
 +++ b/test/test_php_compat.c
 @@ -0,0 +1,527 @@
@@ -2417,13 +2624,13 @@ index 0000000..e66db43
 +{
 +    size_t len = 0;
 +    const char *name = chc_type_name(type, &len);
-+    char formatted[128];
-+    memset(formatted, 0xa5, sizeof formatted);
-+    CHECK(len < sizeof formatted);
-+    CHECK_EQ_U64(chc_type_format(type, formatted, sizeof formatted), len);
-+    if (len < sizeof formatted) {
-+        CHECK(memcmp(formatted, name, len) == 0);
-+        CHECK(formatted[len] == '\0');
++    char spelling[128];
++    CHECK(name != NULL);
++    CHECK(len < sizeof spelling);
++    /* The name may borrow from a shared buffer; read every byte of it. */
++    if (name && len < sizeof spelling) {
++        memcpy(spelling, name, len);
++        CHECK(memchr(spelling, '\0', len) == NULL);
 +    }
 +    for (size_t i = 0; i < chc_type_n_children(type); ++i)
 +        check_type_spelling(chc_type_child(type, i));
@@ -2797,113 +3004,85 @@ index 0000000..27878c1
 +    fprintf(stderr, "all PHP compatibility live tests passed\n");
 +    return 0;
 +}
-diff --git a/LOCAL_PATCHES.md b/LOCAL_PATCHES.md
-new file mode 100644
-index 0000000..32af7ef
---- /dev/null
-+++ b/LOCAL_PATCHES.md
-@@ -0,0 +1,104 @@
-+# Local compatibility patch
+diff --git a/test/test_prepared.c b/test/test_prepared.c
+index c1504cf..9cee280 100644
+--- a/test/test_prepared.c
++++ b/test/test_prepared.c
+@@ -74,6 +74,7 @@ client_over(chc_client *c, chc_io *io, const chc_alloc *al, chc_compression m,
+     c->compression = m;
+     c->codec = m == CHC_COMP_NONE ? NULL : codec;
+     c->server.revision = revision;
++    c->max_compression_chunk_size = CHC_COMPRESS_MAX_CHUNK;
+ }
+ 
+ static void
+@@ -202,7 +203,7 @@ test_frame_sink_matches_chunks(void)
+             chc__frame_sink fs;
+             chc_io fs_io;
+             int rc = chc__frame_sink_init(&fs, &fs_io, &streamed_io, &codec, modes[m],
+-                                          &al, &err);
++                                          CHC_COMPRESS_MAX_CHUNK, &al, &err);
+             for (size_t at = 0, k = 0; rc == CHC_OK && at < len; k++) {
+                 size_t n = sizes[k % 6];
+                 if (n > len - at) n = len - at;
+diff --git a/test/test_wire_errors.c b/test/test_wire_errors.c
+index 95d1d03..94deb12 100644
+--- a/test/test_wire_errors.c
++++ b/test/test_wire_errors.c
+@@ -726,6 +726,48 @@ test_read_oom_sweep(void)
+     }
+ }
+ 
++static void
++test_block_write_long_type(void)
++{
++    current_test = "block_write_long_type";
++    chc_alloc al = chc_alloc_stdlib();
++    test_mem_sink sink;
++    chc_io io;
++    chc_err err = {};
 +
-+This directory contains ClickHouse/clickhouse-c commit
-+`084498e63a8e814d8f8ab9a32b923d7d6c3c7d9f`, including its license,
-+documentation, examples, and tests. The migration retains the revision examined
-+in the original analysis. No newer upstream implementation is mixed into it.
++    /* Valid type names retain their full spelling beyond 255 bytes. */
++    char deep[600];
++    size_t levels = 60, n = 0;
++    for (size_t i = 0; i < levels; i++) n += (size_t) sprintf(deep + n, "Array(");
++    n += (size_t) sprintf(deep + n, "Int32");
++    for (size_t i = 0; i < levels; i++) deep[n++] = ')';
++    deep[n] = '\0';
 +
-+Apply `patches/clickhouse-c/0001-php-compatibility.patch` with `git apply` from
-+a checkout of that commit to reproduce the local changes. Paths in the patch
-+are relative to this directory. Reapply or explicitly retire the patch when
-+updating upstream.
++    chc_type *t = type_of(&al, deep);
++    if (t) {
++        chc_column leaf = chc_build_fixed(NULL, 4, 0);
++        chc_column arr = chc_build_array(NULL, 0, &leaf);
++        chc_block_col col = { .name = "c", .name_len = 1, .type = t, .col = &arr };
++        test_mem_sink_init(&sink, &io);
++        CHECK(chc_block_write_cols(&io, &col, 1, 0, NULL, &err) == CHC_OK);
++        test_mem_src src;
++        chc_io input;
++        test_mem_src_init(&src, &input, sink.data, sink.len);
++        chc_block_opts opts = {0};
++        chc_block *block = NULL;
++        CHECK(test_block_read_io(&input, &al, &opts, &block, &err) == CHC_OK);
++        if (block) {
++            size_t actual_len = 0;
++            const char *actual = chc_type_name(chc_block_column_type(block, 0), &actual_len);
++            CHECK(actual_len == n);
++            CHECK(actual && memcmp(actual, deep, n) == 0);
++        }
++        chc_block_destroy(block, &al);
++        test_mem_sink_free(&sink);
++        chc_type_destroy(t, &al);
++    }
++}
 +
-+## 0001-php-compatibility.patch
-+
-+The patch adds the protocol behavior required by the existing PHP API:
-+
-+- `chc_client_opts.protocol_revision` selects an advertised revision no greater
-+  than 54465. Zero preserves upstream's default. The PHP adapter uses 54459,
-+  matching its previous client. `allow_legacy_server` enables the Hello,
-+  ClientInfo, settings, parameter, progress, and block feature gates needed for
-+  older peers. It does not change the default 54462 minimum.
-+- `skip_init_ping` allows the adapter to preserve the constructor's existing
-+  handshake. Zero retains upstream's Ping probe. Both synchronous and async
-+  clients apply these options.
-+- The Hello identity and credentials, settings, and parameters accept explicit
-+  lengths when `strings_have_lengths` is true. Default callers retain their
-+  NUL-terminated string behavior.
-+- `chc_server_info.server_revision` preserves the server's actual revision.
-+  `revision` remains the negotiated revision. The client owns the `full_name`,
-+  `full_timezone`, and `full_display_name` strings and their length fields;
-+  callers borrow them until close, or until a timezone update replaces that
-+  field. Existing fixed arrays remain truncated compatibility views. The
-+  default 4096-byte Hello string limit remains available. The PHP translation
-+  unit sets `CHC_MAX_HELLO_STRING_SIZE` and `CHC_MAX_PROTOCOL_STRING_SIZE` to
-+  `0x00FFFFFF`, preserving its previous metadata limit. Metadata strings grow
-+  only as bytes arrive, preserving the previous client's allocation behavior.
-+- `defer_data_terminator` and `chc_client_send_data_named()` allow callers to
-+  send external tables before the final unnamed empty Data block. Ordinary
-+  queries retain automatic finalization.
-+- Block writers use the type parser's complete stored name. The former
-+  256-byte staging buffer is removed. Its rejection test now checks a valid
-+  long type's complete roundtrip.
-+- `has_max_compression_chunk_size` selects a runtime compression chunk limit.
-+  When present, zero means no configured cap; wire and codec size limits still
-+  apply. When absent, upstream's 65535-byte default remains. Size calculations
-+  are checked before frame allocation and wire narrowing.
-+- `chc_column_destroy()` exposes the existing owned-column destructor. Columns
-+  borrowed from blocks remain owned by their block; types remain separately
-+  owned. Empty initializers in implementation headers use C11 syntax.
-+- Fixed, String, nullable, array-offset, LowCardinality-index, and compressed
-+  input buffers grow in steps as preceding bytes arrive. Ioless readers defer
-+  allocation until the submitted payload is available. String buffers double
-+  their capacity across rows. The PHP adapter trims the buffers of blocks that
-+  `selectStream()` retains. Valid empty compressed frames are consumed before
-+  reading the next data-bearing frame.
-+  Block metadata arrays grow as
-+  columns arrive, and cleanup visits only allocated slots. Type-child and Tuple
-+  field arrays grow geometrically instead of reallocating for every element.
-+  In PHP compatibility mode, parsed nodes borrow length-delimited names from
-+  one immutable, reference-counted spelling buffer. Partial parsing and
-+  SimpleAggregateFunction unwrapping preserve ownership without copying every
-+  subtree's spelling. Generic upstream mode retains separate terminated names.
-+- `CHC_PHP_COMPAT=1` selects the previous column factory's supported types,
-+  required temporal parameters, diagnostics, and 1 GiB decompressed-frame
-+  limit. A frame that declares more output than its codec can produce from
-+  its compressed bytes is rejected before the output buffer is allocated. It
-+  validates offsets before consuming their nested values and checks
-+  dictionary indexes before returning a block. SimpleAggregateFunction with a
-+  supported terminal argument becomes that argument's type, matching the old
-+  factory. LowCardinality dictionaries retain the previous String/FixedString
-+  restriction beneath Nullable wrappers. Incoming DateTime timezones and named
-+  Tuple fields remain intact. Empty Tuple factory errors retain their original
-+  diagnostic, including inside LowCardinality dictionaries.
-+  Empty DateTime, DateTime64, Time64, and fixed-width Decimal argument lists
-+  retain the previous zero-precision defaults and canonical wire names. Required
-+  argument failures are deferred until the factory constructs the affected node,
-+  preserving both their diagnostics and outer-type rejection precedence.
-+  Outgoing PHP-specific normalization belongs to the binding's column builder.
-+- In PHP compatibility mode, ClientInfo uses the same owned identity bytes as
-+  Hello. `CHC_ZSTD_COMPRESSION_LEVEL=1` restores the previous encoder level;
-+  without an override, the upstream ZSTD default remains available.
-+- PHP Query and uncompressed Data packets coalesce small writes in an 8 KiB
-+  stack buffer, matching the previous output buffer. Large payloads can write
-+  directly to the transport. A Query and its automatic Data terminator share one
-+  flush boundary. A successful send flushes all bytes before returning; errors
-+  retain no pending buffer across calls. Compression framing and chunk limits
-+  are unchanged.
-+- PHP compatibility mode rejects Totals and Extremes packets with the previous
-+  native errors before reading their bodies. Generic upstream clients retain
-+  support for both packet types.
-+
-+Revision constants follow the existing vendored C++ client's feature gates and
-+[ClickHouse's protocol definitions](https://github.com/ClickHouse/ClickHouse/blob/master/src/Core/ProtocolDefines.h).
-+The default decoder limits remain available; PHP overrides preserve its prior
-+limits and column validation remains mandatory.
-+
-+`test/test_php_compat.c` checks compatibility against wire fixtures, including
-+legacy revisions, full metadata, explicit credential lengths, and no implicit
-+Ping. These are unit tests, not live interoperability evidence.
-+`test/test_client_tcp.c` adds live external-table queries with a long Enum16 type
-+at revision 54459, using uncompressed, LZ4, and ZSTD connections and both capped
-+and uncapped chunks. `test/test_php_live.c` repeats the compatible operations
-+with `CHC_PHP_COMPAT=1` against a separate disposable server. The standard
-+`bash test.sh` runner includes these tests.
+ int
+ main(void)
+ {
+@@ -741,6 +783,7 @@ main(void)
+     test_write_failure_sweep();
+     test_read_oom_sweep();
+     test_forged_sizes();
++    test_block_write_long_type();
+ 
+     if (fail_count) {
+         fprintf(stderr, "%d failure(s)\n", fail_count);

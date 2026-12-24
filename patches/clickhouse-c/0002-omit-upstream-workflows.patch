@@ -1,6 +1,6 @@
 diff --git a/.github/workflows/docs_sync.yml b/.github/workflows/docs_sync.yml
 deleted file mode 100644
-index df582e3..0000000
+index 815199f..0000000
 --- a/.github/workflows/docs_sync.yml
 +++ /dev/null
 @@ -1,212 +0,0 @@
@@ -119,7 +119,7 @@ index df582e3..0000000
 -    runs-on: ubuntu-latest
 -    steps:
 -      - name: Checkout docs source
--        uses: actions/checkout@v5
+-        uses: actions/checkout@v7
 -        with:
 -          # On a release, take the docs as of the released tag; otherwise take
 -          # the default checkout (post-merge default branch / dispatched ref).
@@ -218,7 +218,7 @@ index df582e3..0000000
 -          fi
 diff --git a/.github/workflows/docs_verify.yml b/.github/workflows/docs_verify.yml
 deleted file mode 100644
-index 92d9506..0000000
+index a268b4e..0000000
 --- a/.github/workflows/docs_verify.yml
 +++ /dev/null
 @@ -1,50 +0,0 @@
@@ -248,7 +248,7 @@ index 92d9506..0000000
 -      image: clickhouse/docs-builder
 -    steps:
 -      - name: Checkout docs source
--        uses: actions/checkout@v5
+-        uses: actions/checkout@v7
 -
 -      # Fetch the check driver from ClickHouse/ClickHouse rather than vendoring
 -      # it. The driver shallow/sparse-clones the aggregator docs plus its CI
@@ -274,7 +274,7 @@ index 92d9506..0000000
 -            --scoped
 diff --git a/.github/workflows/test.yml b/.github/workflows/test.yml
 deleted file mode 100644
-index 57f472a..0000000
+index e66fe85..0000000
 --- a/.github/workflows/test.yml
 +++ /dev/null
 @@ -1,69 +0,0 @@
@@ -292,12 +292,12 @@ index 57f472a..0000000
 -  test:
 -    runs-on: ubuntu-latest
 -    steps:
--      - uses: actions/checkout@v6
+-      - uses: actions/checkout@v7
 -
 -      # Cached .debs key off this workflow file: editing the package list below
 -      # busts it; upstream lts bumps fall back to the restore-key prefix.
 -      - name: Cache apt packages
--        uses: actions/cache@v5
+-        uses: actions/cache@v6
 -        with:
 -          path: ~/.apt-cache
 -          key: apt-${{ runner.os }}-${{ hashFiles('.github/workflows/test.yml') }}
@@ -348,18 +348,18 @@ index 57f472a..0000000
 -          path: /tmp/ch-test-srv*/server.*
 -          if-no-files-found: ignore
 diff --git a/LOCAL_PATCHES.md b/LOCAL_PATCHES.md
-index 32af7ef..2988504 100644
+index 955a132..c2a4ddc 100644
 --- a/LOCAL_PATCHES.md
 +++ b/LOCAL_PATCHES.md
 @@ -1,13 +1,13 @@
 -# Local compatibility patch
 +# Local patches
-
+ 
  This directory contains ClickHouse/clickhouse-c commit
- `084498e63a8e814d8f8ab9a32b923d7d6c3c7d9f`, including its license,
- documentation, examples, and tests. The migration retains the revision examined
- in the original analysis. No newer upstream implementation is mixed into it.
-
+ `9684bdd7d12a6a946dae65556f7b7560ca5973cb`, including its license,
+ documentation, examples, and tests. Everything outside the patches below is
+ that commit unchanged.
+ 
 -Apply `patches/clickhouse-c/0001-php-compatibility.patch` with `git apply` from
 -a checkout of that commit to reproduce the local changes. Paths in the patch
 -are relative to this directory. Reapply or explicitly retire the patch when
@@ -367,9 +367,9 @@ index 32af7ef..2988504 100644
 +with `git apply` in filename order to reproduce the local changes. Patch paths
 +are relative to this directory. Reapply or explicitly retire each patch when
  updating upstream.
-
+ 
  ## 0001-php-compatibility.patch
-@@ -102,3 +102,15 @@ at revision 54459, using uncompressed, LZ4, and ZSTD connections and both capped
+@@ -110,3 +110,15 @@ at revision 54459, using uncompressed, LZ4, and ZSTD connections and both capped
  and uncapped chunks. `test/test_php_live.c` repeats the compatible operations
  with `CHC_PHP_COMPAT=1` against a separate disposable server. The standard
  `bash test.sh` runner includes these tests.

@@ -58,7 +58,7 @@ Add `extension=clickhouse.so` to your `php.ini`. Source builds need a C11 compil
 
 TLS builds link directly to OpenSSL's `libssl` and `libcrypto`. You do not need to enable PHP's OpenSSL extension.
 
-The bundled C client is pinned to [`084498e63a8e814d8f8ab9a32b923d7d6c3c7d9f`](https://github.com/ClickHouse/clickhouse-c/tree/084498e63a8e814d8f8ab9a32b923d7d6c3c7d9f), with [documented compatibility patches](lib/clickhouse-c/LOCAL_PATCHES.md). The PHP adapter retains the previous client's protocol revision gates instead of imposing the C library's default ClickHouse 23.3 minimum. Individual types and SQL features still require a server that supports them.
+The bundled C client is pinned to [`9684bdd7d12a6a946dae65556f7b7560ca5973cb`](https://github.com/ClickHouse/clickhouse-c/tree/9684bdd7d12a6a946dae65556f7b7560ca5973cb), with [documented compatibility patches](lib/clickhouse-c/LOCAL_PATCHES.md). The PHP adapter retains the previous client's protocol revision gates instead of imposing the C library's default ClickHouse 23.3 minimum. Individual types and SQL features still require a server that supports them.
 
 ### Platforms
 

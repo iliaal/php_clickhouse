@@ -658,6 +658,25 @@ test_write_map(void)
         "6\tabc");
 }
 
+/* Type names past 255 bytes, eg a wide Enum, reach the wire whole. */
+static void
+test_write_long_enum(void)
+{
+    current_test = "write_long_enum";
+    char type[1024];
+    int n = snprintf(type, sizeof type, "Enum16(");
+    for (int i = 0; i < 40; i++)
+        n += snprintf(type + n, sizeof type - (size_t) n, "%s'label_%02d' = %d",
+                      i ? ", " : "", i, i + 1);
+    snprintf(type + n, sizeof type - (size_t) n, ")");
+    CHECK(strlen(type) > 255);
+    int16_t vals[2] = { 1, 40 };
+    chc_column ce = chc_build_fixed(vals, sizeof vals[0], 2);
+    run_column_roundtrip(current_test, "e", type, &ce,
+        "SELECT arrayStringConcat(groupArray(toString(e)), ',') FROM table",
+        "label_00,label_39");
+}
+
 /* Point = Tuple(Float64, Float64); exercises the geo writer (depth 0). */
 static void
 test_write_point(void)
@@ -691,6 +710,24 @@ test_write_linestring(void)
         "SELECT sum(length(l)), sum(arraySum(arrayMap(p -> p.1 + p.2, l))) "
         "FROM table",
         "3\t21");
+}
+
+static void
+test_write_multipoint(void)
+{
+    current_test = "write_multipoint";
+    /* Rows: [(1,2)], [], [(3,4),(5,6)] */
+    uint64_t offs[3] = { 1, 1, 3 };
+    double xs[3] = { 1.0, 3.0, 5.0 };
+    double ys[3] = { 2.0, 4.0, 6.0 };
+    chc_column cx = chc_build_fixed(xs, sizeof xs[0], 3);
+    chc_column cy = chc_build_fixed(ys, sizeof ys[0], 3);
+    chc_column *kids[2] = { &cx, &cy };
+    chc_column pt = chc_build_tuple(kids, 2);
+    chc_column mp = chc_build_array(offs, 3, &pt);
+    run_column_roundtrip(current_test, "mp", "MultiPoint", &mp,
+        "SELECT groupArray(length(mp)), toTypeName(any(mp)) FROM table",
+        "[1,0,2]\tMultiPoint");
 }
 
 /* Builder path: differing row counts append fine; mismatch surfaces at write. */
@@ -799,8 +836,10 @@ int main(void)
     test_write_object_string_wire();
     test_write_tuple();
     test_write_map();
+    test_write_long_enum();
     test_write_point();
     test_write_linestring();
+    test_write_multipoint();
     test_builder_guards();
     test_write_cols_direct();
     if (fail_count) {

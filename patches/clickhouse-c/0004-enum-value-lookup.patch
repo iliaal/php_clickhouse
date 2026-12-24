@@ -1,11 +1,11 @@
 diff --git a/LOCAL_PATCHES.md b/LOCAL_PATCHES.md
-index d000960..4544f9b 100644
+index f860f2a..3c5e412 100644
 --- a/LOCAL_PATCHES.md
 +++ b/LOCAL_PATCHES.md
-@@ -139,3 +139,12 @@ few bytes:
-   read as the next packet. `CHC_MAX_NESTED_EXCEPTIONS` (64) bounds the chain.
- - More than `CHC_MAX_EMPTY_FRAMES` (64) consecutive empty compressed frames
-   fail the read. A valid empty frame still precedes data as before.
+@@ -149,3 +149,12 @@ few bytes:
+   fail the read. A valid empty frame still precedes data as before. Only PHP
+   compatibility mode reaches this bound; upstream mode rejects the first empty
+   frame.
 +
 +## 0004-enum-value-lookup.patch
 +
@@ -16,10 +16,10 @@ index d000960..4544f9b 100644
 +repeated value still resolves to its first name. The PHP adapter uses it to
 +read Enum8 and Enum16 cells and to check integer Enum values it writes.
 diff --git a/clickhouse.h b/clickhouse.h
-index a1a5a17..09edba7 100644
+index 60ca20a..51af112 100644
 --- a/clickhouse.h
 +++ b/clickhouse.h
-@@ -252,6 +252,10 @@ size_t       chc_type_enum_count(const chc_type *t);
+@@ -262,6 +262,10 @@ size_t       chc_type_enum_count(const chc_type *t);
  void         chc_type_enum_at(const chc_type *t, size_t i,
                                const char **name, size_t *name_len,
                                int64_t *value);
@@ -30,7 +30,7 @@ index a1a5a17..09edba7 100644
  
  /* Return a Tuple or Nested field name, or NULL for unnamed fields,
   * invalid indexes, or other types */
-@@ -1164,6 +1168,7 @@ struct chc_type {
+@@ -1220,6 +1224,7 @@ struct chc_type {
          struct {
              size_t n;
              struct { char *name; uint32_t name_len; int16_t value; } *items;
@@ -38,7 +38,7 @@ index a1a5a17..09edba7 100644
          } enum_;
      };
  };
-@@ -1237,6 +1242,21 @@ void             chc_type_enum_at(const chc_type *t, size_t i,
+@@ -1294,6 +1299,21 @@ void             chc_type_enum_at(const chc_type *t, size_t i,
      if (name_len) *name_len = t->enum_.items[i].name_len;
      if (value) *value = t->enum_.items[i].value;
  }
@@ -60,7 +60,7 @@ index a1a5a17..09edba7 100644
  
  const char *
  chc_type_tuple_field_name(const chc_type *t, size_t i, size_t *out_len)
-@@ -1575,6 +1595,8 @@ chc__type_push_enum(const chc_alloc *al, chc_type *parent,
+@@ -1616,6 +1636,8 @@ chc__type_push_enum(const chc_alloc *al, chc_type *parent,
      parent->enum_.items[n].name = nm;
      parent->enum_.items[n].name_len = name_len;
      parent->enum_.items[n].value = value;
@@ -70,10 +70,10 @@ index a1a5a17..09edba7 100644
      return CHC_OK;
  }
 diff --git a/doc/clickhouse.md b/doc/clickhouse.md
-index 7e3f388..2f94eaa 100644
+index 22c3af0..b1cdbc0 100644
 --- a/doc/clickhouse.md
 +++ b/doc/clickhouse.md
-@@ -188,6 +188,7 @@ size_t           chc_type_enum_count        (const chc_type *t);
+@@ -190,6 +190,7 @@ size_t           chc_type_enum_count        (const chc_type *t);
  void             chc_type_enum_at           (const chc_type *t, size_t i,
                                               const char **name, size_t *name_len,
                                               int64_t *value);

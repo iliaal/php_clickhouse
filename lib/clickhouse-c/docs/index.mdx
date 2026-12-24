@@ -494,10 +494,10 @@ caller owns `*exc` and frees it with `chc_exception_free`. Pass `NULL` to discar
 
 The block reader decodes:
 
-- `Int8`–`Int256`, `UInt8`–`UInt256`
+- `Int8`–`Int512`, `UInt8`–`UInt512`
 - `Float32`, `Float64`, `BFloat16`
 - `Bool`
-- `Decimal32`, `Decimal64`, `Decimal128`, `Decimal256`
+- `Decimal32`, `Decimal64`, `Decimal128`, `Decimal256`, `Decimal512`
 - `Date`, `Date32`, `DateTime`, `DateTime64`, `Time`, `Time64`
 - `String`, `FixedString(N)`
 - `UUID`, `IPv4`, `IPv6`

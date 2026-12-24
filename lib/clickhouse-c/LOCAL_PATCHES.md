@@ -1,9 +1,9 @@
 # Local patches
 
 This directory contains ClickHouse/clickhouse-c commit
-`084498e63a8e814d8f8ab9a32b923d7d6c3c7d9f`, including its license,
-documentation, examples, and tests. The migration retains the revision examined
-in the original analysis. No newer upstream implementation is mixed into it.
+`9684bdd7d12a6a946dae65556f7b7560ca5973cb`, including its license,
+documentation, examples, and tests. Everything outside the patches below is
+that commit unchanged.
 
 Import the complete upstream tree, then apply `patches/clickhouse-c/*.patch`
 with `git apply` in filename order to reproduce the local changes. Patch paths
@@ -37,16 +37,20 @@ The patch adds the protocol behavior required by the existing PHP API:
 - `defer_data_terminator` and `chc_client_send_data_named()` allow callers to
   send external tables before the final unnamed empty Data block. Ordinary
   queries retain automatic finalization.
-- Block writers use the type parser's complete stored name. The former
-  256-byte staging buffer is removed. Its rejection test now checks a valid
-  long type's complete roundtrip.
+- `test/test_wire_errors.c` adds a roundtrip of a deeply nested type whose
+  name exceeds 255 bytes.
 - `has_max_compression_chunk_size` selects a runtime compression chunk limit.
   When present, zero means no configured cap; wire and codec size limits still
   apply. When absent, upstream's 65535-byte default remains. Size calculations
-  are checked before frame allocation and wire narrowing.
+  are checked before frame allocation and wire narrowing. Limits up to 65535
+  bytes compress the body while serializing it, as upstream does; larger or
+  absent limits serialize the body first, so no more than its size is reserved.
+- Upstream prepared blocks are encoded for the current protocol, so
+  `chc_client_send_prepared()` refuses a server without custom serialization
+  support. Skipped protocol strings use `CHC_MAX_PROTOCOL_STRING_SIZE`.
 - `chc_column_destroy()` exposes the existing owned-column destructor. Columns
   borrowed from blocks remain owned by their block; types remain separately
-  owned. Empty initializers in implementation headers use C11 syntax.
+  owned.
 - Fixed, String, nullable, array-offset, LowCardinality-index, and compressed
   input buffers grow in steps as preceding bytes arrive. Ioless readers defer
   allocation until the submitted payload is available. String buffers double
@@ -54,7 +58,8 @@ The patch adds the protocol behavior required by the existing PHP API:
   `selectStream()` retains. Valid empty compressed frames are consumed before
   reading the next data-bearing frame.
   Block metadata arrays grow as
-  columns arrive, and cleanup visits only allocated slots. Type-child and Tuple
+  columns arrive, and cleanup visits only allocated slots, where upstream
+  reserves them for every declared column. Type-child and Tuple
   field arrays grow geometrically instead of reallocating for every element.
   In PHP compatibility mode, parsed nodes borrow length-delimited names from
   one immutable, reference-counted spelling buffer. Partial parsing and
@@ -76,6 +81,9 @@ The patch adds the protocol behavior required by the existing PHP API:
   argument failures are deferred until the factory constructs the affected node,
   preserving both their diagnostics and outer-type rejection precedence.
   Outgoing PHP-specific normalization belongs to the binding's column builder.
+  The mode leaves type argument counts to the column factory, which reports
+  them in the previous words, and accepts the empty compressed frames that
+  upstream now rejects.
 - In PHP compatibility mode, ClientInfo uses the same owned identity bytes as
   Hello. `CHC_ZSTD_COMPRESSION_LEVEL=1` restores the previous encoder level;
   without an override, the upstream ZSTD default remains available.
@@ -138,7 +146,9 @@ few bytes:
   The bytes of a nested exception no longer remain in the input buffer to be
   read as the next packet. `CHC_MAX_NESTED_EXCEPTIONS` (64) bounds the chain.
 - More than `CHC_MAX_EMPTY_FRAMES` (64) consecutive empty compressed frames
-  fail the read. A valid empty frame still precedes data as before.
+  fail the read. A valid empty frame still precedes data as before. Only PHP
+  compatibility mode reaches this bound; upstream mode rejects the first empty
+  frame.
 
 ## 0004-enum-value-lookup.patch
 

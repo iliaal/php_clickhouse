@@ -37,7 +37,8 @@
 #define CHC_ZSTD_COMPRESSION_LEVEL 1
 #define CHC_MAX_HELLO_STRING_SIZE 0x00FFFFFFu
 #define CHC_MAX_PROTOCOL_STRING_SIZE 0x00FFFFFFu
-#define CHC_MAX_STRING_SIZE SIZE_MAX
+/* clickhouse-c requires room for a String's NUL terminator in size_t. */
+#define CHC_MAX_STRING_SIZE (SIZE_MAX - 1)
 #define CHC_MAX_TYPE_DEPTH 512
 #define CHC_MAX_NUM_COLUMNS SIZE_MAX
 #define CHC_MAX_NUM_ROWS SIZE_MAX

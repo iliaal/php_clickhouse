@@ -218,6 +218,26 @@ int  chc_client_send_data_named(chc_client *c, const chc_block_builder *bb,
                                 const char *table_name, size_t table_name_len,
                                 chc_err *err);
 
+/* Own encoded block bytes for reuse on connections with matching compression. */
+typedef struct chc_prepared_block {
+    chc_compression compression;
+    uint64_t        n_rows;
+    size_t          raw_len;   /* serialized body bytes before compression */
+    uint8_t        *bytes;
+    size_t          len;
+    size_t          cap;
+} chc_prepared_block;
+
+/* Free any existing prepared block before reusing `out`. */
+int  chc_block_prepare(const chc_block_builder *bb, chc_compression compression,
+                       const chc_codec *codec, const chc_alloc *al,
+                       chc_prepared_block *out, chc_err *err);
+void chc_prepared_block_free(chc_prepared_block *pb, const chc_alloc *al);
+
+/* Send stored block bytes. Reject mismatched compression before writing. */
+int  chc_client_send_prepared(chc_client *c, const chc_prepared_block *pb,
+                              chc_err *err);
+
 int  chc_client_send_cancel(chc_client *c, chc_err *err);
 int  chc_client_send_ping(chc_client *c, chc_err *err);
 
@@ -342,7 +362,6 @@ chc__read_i32_le(chc_in *in, int32_t *out, chc_err *err)
 static int
 chc__client_send_hello(chc_client *c, const chc_client_opts *opts, chc_err *err)
 {
-    int rc;
     const char *name = opts->client_name ? opts->client_name : "clickhouse-c";
     size_t name_len = opts->strings_have_lengths && opts->client_name
         ? opts->client_name_len : strlen(name);
@@ -358,7 +377,8 @@ chc__client_send_hello(chc_client *c, const chc_client_opts *opts, chc_err *err)
         c->client_name_len = name_len;
     }
 
-    if ((rc = chc__write_varuint(c->io, CHC__CLIENT_HELLO, err))) return rc;
+    int rc = chc__write_varuint(c->io, CHC__CLIENT_HELLO, err);
+    if (rc) return rc;
     if ((rc = chc__write_string (c->io, name, name_len, err)))   return rc;
     if ((rc = chc__write_varuint(c->io, opts->client_version_major, err))) return rc;
     if ((rc = chc__write_varuint(c->io, opts->client_version_minor, err))) return rc;
@@ -369,20 +389,16 @@ chc__client_send_hello(chc_client *c, const chc_client_opts *opts, chc_err *err)
     return CHC_OK;
 }
 
-/* Read Hello-bounded server string into dst, truncating to cap - 1 bytes */
 static int
-chc__read_server_string(chc_in *in, char *dst, size_t cap, chc_err *err)
+chc__skip_string(chc_in *in, chc_err *err)
 {
     uint64_t len;
     int rc = chc__read_varuint(in, &len, err);
     if (rc != CHC_OK) return rc;
-    if (len > CHC__MAX_HELLO_STRING || len >= SIZE_MAX)
-        return chc__err_set(err, CHC_ERR_PROTOCOL, "server string too long: %llu",
+    if (len > CHC_MAX_PROTOCOL_STRING_SIZE || len >= SIZE_MAX)
+        return chc__err_set(err, CHC_ERR_PROTOCOL, "string too long: %llu",
                             (unsigned long long) len);
-    size_t n = len < cap ? (size_t) len : cap - 1;
-    if ((rc = chc__read_bytes(in, dst, n, err))) return rc;
-    dst[n] = '\0';
-    return chc__skip_bytes(in, (size_t) len - n, err);
+    return chc__skip_bytes(in, (size_t) len, err);
 }
 
 static void
@@ -446,8 +462,8 @@ chc__read_exception(chc_client *c, chc_exception **out, chc_err *err)
     chc_exception *e = chc__calloc(c->al, sizeof *e, err);
     if (!e) return CHC_ERR_OOM;
     uint8_t has_nested;
-    int rc;
-    if ((rc = chc__read_i32_le (&c->in, &e->code, err)) ||
+    int rc = chc__read_i32_le(&c->in, &e->code, err);
+    if (rc ||
         (rc = chc__read_string (&c->in, &e->name,         &e->name_len,         err)) ||
         (rc = chc__read_string (&c->in, &e->display_text, &e->display_text_len, err)) ||
         (rc = chc__read_string (&c->in, &e->stack_trace,  &e->stack_trace_len,  err)) ||
@@ -499,7 +515,6 @@ chc__client_recv_hello(chc_client *c, chc_exception **exc, chc_err *err)
     /* Commit only complete Hello, async handshake retries on WOULD_BLOCK */
     chc_server_info s = {0};
     uint64_t n_rules, nonce;
-    char rule[1];
     if ((rc = chc__read_server_string_full(&c->in, s.name, sizeof s.name,
                                            &s.full_name, &s.full_name_len, err)) ||
         (rc = chc__read_varuint(&c->in, &s.version_major, err)) ||
@@ -532,7 +547,7 @@ chc__client_recv_hello(chc_client *c, chc_exception **exc, chc_err *err)
         }
         /* Pattern & message pairs, discarded */
         for (uint64_t i = 0; i < 2 * n_rules; i++)
-            if ((rc = chc__read_server_string(&c->in, rule, sizeof rule, err))) goto fail;
+            if ((rc = chc__skip_string(&c->in, err))) goto fail;
     }
     /* Nonce only serves interserver secret */
     if (s.revision >= CHC__REV_NONCE &&
@@ -660,20 +675,27 @@ chc_client_send_cancel(chc_client *c, chc_err *err)
  * both the uncompressed direct path and the compressed buffer-then-emit
  * path. */
 static int
+chc__write_block_body(chc_io *sink, const chc_block_builder *bb,
+                      const chc_block_opts *opts, chc_err *err)
+{
+    if (bb) return chc_block_write(sink, bb, opts, err);
+
+    int rc = CHC_OK;
+    if (opts->has_block_info && (rc = chc__write_block_info(sink, err))) return rc;
+    if ((rc = chc__write_varuint(sink, 0, err))) return rc;  /* n_cols */
+    if ((rc = chc__write_varuint(sink, 0, err))) return rc;  /* n_rows */
+    return CHC_OK;
+}
+
+static int
 chc__client_write_block_body(chc_client *c, chc_io *sink, const chc_block_builder *bb,
                              chc_err *err)
 {
-    int rc;
     chc_block_opts opts = {
         .has_block_info = c->server.revision >= CHC__REV_BLOCK_INFO,
         .has_custom_serialization = c->server.revision >= CHC__REV_CUSTOM_SERIALIZATION,
     };
-    if (bb) return chc_block_write(sink, bb, &opts, err);
-
-    if (opts.has_block_info && (rc = chc__write_block_info(sink, err))) return rc;
-    if ((rc = chc__write_varuint(sink, 0, err))) return rc;  /* n_cols */
-    if ((rc = chc__write_varuint(sink, 0, err))) return rc;  /* n_rows */
-    return CHC_OK;
+    return chc__write_block_body(sink, bb, &opts, err);
 }
 
 typedef struct {
@@ -734,14 +756,25 @@ chc__client_write_data(chc_client *c, chc_io *io, const chc_block_builder *bb,
         return chc__err_set(err, CHC_ERR_USAGE,
                             "compression enabled but codec is NULL");
 
+    size_t max_chunk = c->max_compression_chunk_size;
+    if (max_chunk && max_chunk <= CHC_COMPRESS_MAX_CHUNK) {
+        chc__frame_sink fs;
+        chc_io frames_io;
+        rc = chc__frame_sink_init(&fs, &frames_io, io, c->codec, c->compression,
+                                  max_chunk, c->al, err);
+        if (rc == CHC_OK) rc = chc__client_write_block_body(c, &frames_io, bb, err);
+        return chc__frame_sink_finish(&fs, rc, err);
+    }
+
+    /* A larger or unlimited chunk is only as long as the body, so size it from
+     * the serialized body instead of reserving the whole cap up front. */
     chc__mem_sink ms;
     chc_io sink_io;
     chc__mem_sink_init(&ms, &sink_io, c->al);
     rc = chc__client_write_block_body(c, &sink_io, bb, err);
     if (rc != CHC_OK) { chc__mem_sink_free(&ms); return rc; }
     rc = chc__comp_emit_chunks_sized(io, c->codec, c->compression,
-                                     ms.buf, ms.len, c->max_compression_chunk_size,
-                                     c->al, err);
+                                     ms.buf, ms.len, max_chunk, c->al, err);
     chc__mem_sink_free(&ms);
     return rc;
 }
@@ -857,6 +890,73 @@ chc__client_write_query(chc_client *c, chc_io *sink, const char *sql, size_t sql
 }
 
 int
+chc_block_prepare(const chc_block_builder *bb, chc_compression compression,
+                  const chc_codec *codec, const chc_alloc *al,
+                  chc_prepared_block *out, chc_err *err)
+{
+    *out = (chc_prepared_block) {
+        .compression = compression,
+        .n_rows      = bb ? bb->n_rows : 0,
+    };
+    if (compression != CHC_COMP_NONE && !codec)
+        return chc__err_set(err, CHC_ERR_USAGE,
+                            "compression enabled but codec is NULL");
+
+    chc__mem_sink sink;
+    chc_io sink_io;
+    chc__mem_sink_init(&sink, &sink_io, al);
+    /* No connection yet, so encode for the current protocol;
+     * chc_client_send_prepared refuses older peers. */
+    const chc_block_opts opts = {
+        .has_block_info = true,
+        .has_custom_serialization = true,
+    };
+    int rc;
+    if (compression == CHC_COMP_NONE) {
+        rc = chc__write_block_body(&sink_io, bb, &opts, err);
+        out->raw_len = sink.len;
+    } else {
+        chc__frame_sink fs;
+        chc_io frames_io;
+        rc = chc__frame_sink_init(&fs, &frames_io, &sink_io, codec, compression,
+                                  CHC_COMPRESS_MAX_CHUNK, al, err);
+        if (rc == CHC_OK) rc = chc__write_block_body(&frames_io, bb, &opts, err);
+        rc = chc__frame_sink_finish(&fs, rc, err);
+        out->raw_len = fs.total;
+    }
+    if (rc != CHC_OK) { chc__mem_sink_free(&sink); return rc; }
+    out->bytes = sink.buf;
+    out->len   = sink.len;
+    out->cap   = sink.cap;
+    return CHC_OK;
+}
+
+void
+chc_prepared_block_free(chc_prepared_block *pb, const chc_alloc *al)
+{
+    if (!pb) return;
+    if (pb->bytes) al->free(al->ud, pb->bytes, pb->cap);
+    pb->bytes = NULL;
+    pb->len = pb->cap = 0;
+}
+
+int
+chc_client_send_prepared(chc_client *c, const chc_prepared_block *pb,
+                         chc_err *err)
+{
+    if (pb->compression != c->compression)
+        return chc__err_set(err, CHC_ERR_USAGE,
+                            "prepared block compression differs from connection");
+    if (c->server.revision < CHC__REV_CUSTOM_SERIALIZATION)
+        return chc__err_set(err, CHC_ERR_USAGE,
+                            "server does not support prepared blocks");
+    int rc = chc__write_varuint(c->io, CHC__CLIENT_DATA, err);
+    if (rc) return rc;
+    if ((rc = chc__write_string(c->io, "", 0, err))) return rc;
+    return chc__write_bytes(c->io, pb->bytes, pb->len, err);
+}
+
+int
 chc_client_send_query_ex(chc_client *c, const char *sql, size_t sql_len,
                          const chc_query_opts *opts, chc_err *err)
 {
@@ -898,17 +998,6 @@ chc_packet_clear(chc_client *c, chc_packet *p)
     }
 }
 
-/* Skip temp-table name or log tag block-bearing packets carry before block */
-static int
-chc__recv_skip_lead_string(chc_client *c, chc_err *err)
-{
-    char *s; size_t slen;
-    int rc = chc__read_string(&c->in, &s, &slen, err);
-    if (rc != CHC_OK) return rc;
-    c->al->free(c->al->ud, s, slen + 1);
-    return CHC_OK;
-}
-
 /* Read one compressed block body from c->in into *out, io-backed
  * path only. Build a per-call decompressor + io-backed dec_in over the raw in
  * and run the block reader; io-backed refill blocks, so the block always
@@ -941,24 +1030,16 @@ chc__recv_block_compressed(chc_client *c, const chc_block_opts *opts,
     return rc;
 }
 
-/* Frame-granularity compressed resume for an ioless `in`. Keeps a
- * persisted decompressor + ioless decompressed buffer (c->recv_decomp /
- * c->recv_dec_in) alive across CHC_WOULD_BLOCK so a compressed Data block
- * streamed over many reads re-decompresses at most one frame and re-parses at
- * most one column on retry, instead of re-decompressing from frame 0.
+/* Keep decompressed bytes and completed columns across CHC_WOULD_BLOCK.
+ * When parsing needs more bytes, read one frame, then read any complete
+ * buffered frames with matching hashes before parsing again.
  *
- * Demand-driven: pumps exactly one frame whenever the column reader underruns
- * the decompressed buffer. A block's frames sum to exactly its serialized size
- * and the next packet starts with an uncompressed tag, so chc__block_resume_in
- * reports CHC_OK before it would ever demand a frame from the next packet --
- * eager pumping would mis-read that tag as a frame and fail on a hash mismatch.
+ * A block ends on a frame boundary. The next packet starts with an
+ * uncompressed tag, so check the hash before reading another frame.
  *
- * Contract mirrors the uncompressed branch's chc__block_resume_in use:
- *   CHC_OK          -- block complete in c->recv_partial (caller takes it);
- *                      decomp state torn down.
- *   CHC_WOULD_BLOCK -- raw `in` drained mid-frame; partial block + decomp state
- *                      retained, raw rewound to the incomplete frame's start.
- *   other           -- error; recv_partial freed/NULL, decomp state torn down. */
+ * CHC_OK          Leave completed block in c->recv_partial. Free decoder state.
+ * CHC_WOULD_BLOCK Keep partial block and rewind to start of incomplete frame.
+ * Other errors    Free partial block and decompression state. */
 static int
 chc__recv_block_compressed_resume(chc_client *c, const chc_block_opts *opts,
                                   chc_err *err)
@@ -976,10 +1057,31 @@ chc__recv_block_compressed_resume(chc_client *c, const chc_block_opts *opts,
     }
 
     for (;;) {
-        /* Parse as far as the decompressed bytes allow (per-column retain is
-         * active: recv_dec_in is ioless). */
+        chc__in_checkpoint(&c->in);
+        bool verified = false;
+        do {
+            int frc = chc__decomp_read_frame(&c->recv_decomp, verified, err);
+            if (frc == CHC_WOULD_BLOCK) {
+                chc__in_rewind(&c->in);
+                return CHC_WOULD_BLOCK;
+            }
+            if (frc != CHC_OK) {
+                chc__client_recv_state_free(c);
+                return frc;
+            }
+            /* Copy decompressed bytes so the next frame can reuse frame_buf.
+             * An empty frame carries none. */
+            if (!c->recv_decomp.frame_fill) continue;
+            int rc = chc_in_submit(&c->recv_dec_in, c->recv_decomp.frame_buf,
+                                   c->recv_decomp.frame_fill, err);
+            if (rc != CHC_OK) {
+                chc__client_recv_state_free(c);
+                return rc;
+            }
+        } while ((verified = chc__decomp_frame_ready(&c->recv_decomp)));
+
         int rc = chc__block_resume_in(&c->recv_dec_in, c->al, opts,
-                                      &c->recv_partial, &c->recv_next_col, err);
+                                     &c->recv_partial, &c->recv_next_col, err);
         if (rc == CHC_OK) {
             chc__client_recv_comp_free(c);
             return CHC_OK;
@@ -988,28 +1090,6 @@ chc__recv_block_compressed_resume(chc_client *c, const chc_block_opts *opts,
             chc__client_recv_comp_free(c);
             c->recv_partial = NULL;
             c->recv_next_col = 0;
-            return rc;
-        }
-
-        /* recv_dec_in drained mid-block: decompress exactly ONE more frame from
-         * the raw compressed `in` and push it into recv_dec_in. */
-        chc__in_checkpoint(&c->in);             /* frame start on raw */
-        int frc = chc__decomp_read_frame(&c->recv_decomp, err);
-        if (frc == CHC_WOULD_BLOCK) {           /* frame incomplete: need socket bytes */
-            chc__in_rewind(&c->in);             /* keep partial frame buffered */
-            return CHC_WOULD_BLOCK;
-        }
-        if (frc != CHC_OK) {                     /* hash mismatch / codec / oom */
-            chc__client_recv_state_free(c);
-            return frc;
-        }
-        /* Complete frame committed (no rewind); push its decompressed bytes.
-         * chc_in_submit copies, so the next frame may reuse frame_buf. */
-        if (!c->recv_decomp.frame_fill) continue;
-        rc = chc_in_submit(&c->recv_dec_in, c->recv_decomp.frame_buf,
-                           c->recv_decomp.frame_fill, err);
-        if (rc != CHC_OK) {
-            chc__client_recv_state_free(c);
             return rc;
         }
     }
@@ -1109,11 +1189,8 @@ chc__recv_packet_resumable(chc_client *c, chc_packet *out, chc_err *err)
         case CHC_PKT_TABLE_COLUMNS: {
             out->kind = CHC_PKT_TABLE_COLUMNS;
             /* table name + columns metadata; both varstrings, both ignored. */
-            char *s; size_t slen;
-            if ((rc = chc__read_string(&c->in, &s, &slen, err))) goto maybe_rewind;
-            c->al->free(c->al->ud, s, slen + 1);
-            if ((rc = chc__read_string(&c->in, &s, &slen, err))) goto maybe_rewind;
-            c->al->free(c->al->ud, s, slen + 1);
+            if ((rc = chc__skip_string(&c->in, err)) ||
+                (rc = chc__skip_string(&c->in, err))) goto maybe_rewind;
             goto control_done;
         }
 
@@ -1147,7 +1224,8 @@ chc__recv_packet_resumable(chc_client *c, chc_packet *out, chc_err *err)
         }
 
         if (c->server.revision >= CHC__REV_TEMPORARY_TABLES) {
-            rc = chc__recv_skip_lead_string(c, err);
+            /* Skip temp-table name or log tag preceding block */
+            rc = chc__skip_string(&c->in, err);
             if (rc != CHC_OK) goto maybe_rewind;
         }
 

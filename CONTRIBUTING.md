@@ -145,7 +145,7 @@ a plain CLI parent process as well.
 
 `lib/clickhouse-c/` tracks the commit recorded in
 [.upstream/clickhouse-c.yml](.upstream/clickhouse-c.yml). The current pin is
-`084498e63a8e814d8f8ab9a32b923d7d6c3c7d9f`. When updating it:
+`9684bdd7d12a6a946dae65556f7b7560ca5973cb`. When updating it:
 
 1. Import the complete upstream source tree, including its license and tests,
    from the chosen commit. Update the manifest's revision.

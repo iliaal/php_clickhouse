@@ -79,6 +79,26 @@ make_counting_codec(void)
 #define BIG_ROWS 30000   /* > CHC_COMPRESS_MAX_CHUNK raw => multi-frame */
 #define MED_ROWS 5000    /* second multi-frame block, back-to-back */
 
+/* Each attempt to parse the large block's String column allocates offsets. */
+static long      g_offs_allocs;
+static chc_alloc g_real_al;
+
+static void *
+counting_alloc(void *ud, size_t bytes)
+{
+    if (bytes == (size_t) BIG_ROWS * sizeof(uint64_t)) g_offs_allocs++;
+    return g_real_al.alloc(ud, bytes);
+}
+
+static chc_alloc
+make_counting_alloc(void)
+{
+    g_real_al = chc_alloc_stdlib();
+    chc_alloc a = g_real_al;
+    a.alloc = counting_alloc;
+    return a;
+}
+
 static uint8_t *
 build_response_stream(const chc_alloc *al, const chc_block_opts *opts,
                       const chc_codec *codec, size_t *out_len)
@@ -235,7 +255,7 @@ static void
 test_recv_golden_chunk_compressed(void)
 {
     current_test = "recv_golden_chunk_compressed";
-    chc_alloc al = chc_alloc_stdlib();
+    chc_alloc al = make_counting_alloc();
     chc_err err = {};
     chc_block_opts opts = { .has_block_info = true, .has_custom_serialization = true };
     chc_codec codec = make_counting_codec();
@@ -248,11 +268,13 @@ test_recv_golden_chunk_compressed(void)
     size_t on = 0;
     uint64_t oracle_consumed = 0;
     g_decomp_calls = 0;
+    g_offs_allocs = 0;
     if (oracle_decode(stream, len, &codec, &al, oracle, &on, &oracle_consumed, &err) != 0) {
         fprintf(stderr, "%s: oracle decode failed: %s\n", current_test, err.msg);
         fail_count++; free(stream); return;
     }
     long oracle_frames = g_decomp_calls;   /* each frame decompressed once */
+    long oracle_offs = g_offs_allocs;
     CHECK_EQ_U64(on, SEQ_LEN);
     CHECK_EQ_U64(oracle_consumed, len);
     CHECK(oracle[SEQ_LEN - 1].kind == CHC_PKT_END_OF_STREAM);
@@ -267,6 +289,7 @@ test_recv_golden_chunk_compressed(void)
         uint64_t subj_consumed = 0;
         chc_err e = {};
         g_decomp_calls = 0;
+        g_offs_allocs = 0;
         if (subject_decode(stream, len, chunks[ci], &codec, &al,
                            subj, &sn, &subj_consumed, &e) != 0) {
             fprintf(stderr, "%s: chunk=%zu decode failed: %s\n",
@@ -289,12 +312,16 @@ test_recv_golden_chunk_compressed(void)
                     (unsigned long long) oracle_consumed);
             fail_count++;
         }
-        /* Retention: at most one frame decompressed per would-block, so the
-         * total across the whole chunked stream equals the frame count. */
+        /* Decompress each frame once, even when reads split frames. */
         if (g_decomp_calls != oracle_frames) {
-            fprintf(stderr, "%s: chunk=%zu decompressed %ld frames != %ld "
-                    "(re-decompress regression)\n",
+            fprintf(stderr, "%s: chunk=%zu decompressed %ld frames, expected %ld\n",
                     current_test, chunks[ci], g_decomp_calls, oracle_frames);
+            fail_count++;
+        }
+        /* Parse the String column once when the whole stream is buffered. */
+        if (chunks[ci] >= len && g_offs_allocs != oracle_offs) {
+            fprintf(stderr, "%s: chunk=%zu parsed String column %ld times, expected %ld\n",
+                    current_test, chunks[ci], g_offs_allocs, oracle_offs);
             fail_count++;
         }
         for (size_t i = 0; i < on; i++) {

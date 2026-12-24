@@ -163,6 +163,8 @@ $truncated = [
     "fixedstring-width" => response(1, "FixedString(" . DECLARED . ")", str_repeat("A", 16)),
     "uint64-rows" => response(DECLARED / 8, "UInt64", ""),
     "array-offset" => response(1, "Array(UInt64)", wire_u64(DECLARED / 8)),
+    /* 4M columns need 128 MiB of per-column arrays if reserved up front. */
+    "column-count" => "\x01" . str("") . BLOCK_INFO . varint(DECLARED / 64) . varint(1),
 ];
 foreach ($truncated as $label => $response) {
     list($result, $peak, $hwm) = run($response);
@@ -190,6 +192,7 @@ string-length: exception, address space bounded, resident bounded
 fixedstring-width: exception, address space bounded, resident bounded
 uint64-rows: exception, address space bounded, resident bounded
 array-offset: exception, address space bounded, resident bounded
+column-count: exception, address space bounded, resident bounded
 valid string: ok
 valid fixedstring: ok
 valid uint64: ok
