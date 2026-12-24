@@ -417,6 +417,52 @@ static int ch_wide_cell(zval *value, bool is_signed, bool allow_null, uint8_t *o
 	return SUCCESS;
 }
 
+/* The column integer for a float that is a decimal of at most 15 digits at this
+ * scale. Neighbours of that length differ by more than one part in 1e15, so the
+ * division tells them apart. Past 1e22 the power of ten is rounded, and some of
+ * these floats fail the check and are converted as text. */
+static bool ch_decimal_float_units(double number, int precision, int scale, int64_t *out)
+{
+	double power = 1.0, limit = 1.0, units;
+	for (int i = 0; i < scale; ++i) power *= 10.0;
+	for (int i = 0; i < precision && i < 15; ++i) limit *= 10.0;
+	units = round(number * power);
+	if (!(fabs(units) < limit) || units / power != number) return false;
+	*out = (int64_t)units;
+	return true;
+}
+
+/* Decimals in a float written with this many significant digits, or with the
+ * fewest that read back as the same float for -1. */
+static int ch_float_decimals(double number, int digits)
+{
+	char text[32];
+	const char *point, *exponent;
+	int decimals = 0;
+	php_gcvt(number, digits, '.', 'E', text);
+	point = strchr(text, '.');
+	exponent = strchr(text, 'E');
+	/* A lone digit is spelled 1.0E-5. */
+	if (point && strncmp(point, ".0E", 3) != 0) decimals = (int)strspn(point + 1, "0123456789");
+	if (exponent) decimals -= atoi(exponent + 1);
+	return decimals > 0 ? decimals : 0;
+}
+
+/* Decimal text for any other float, or NULL when it needs more decimals than
+ * `scale` even at 14 significant digits; digits past those, as in 0.1 + 0.2,
+ * are rounded off. PHP's string cast rounds every float to 14 digits by
+ * default, so 1234567890123.45 would become 1234567890123.4, and it spells
+ * 0.00001 with an exponent. */
+static zend_string *ch_decimal_float_text(double number, int scale)
+{
+	int decimals = ch_float_decimals(number, -1);
+	if (decimals > scale) {
+		if (ch_float_decimals(number, 14) > scale) return NULL;
+		decimals = scale;
+	}
+	return strpprintf(0, "%.*F", decimals, number);
+}
+
 static int ch_decimal_cell(zval *value, const chc_type *type, bool allow_null, uint8_t *out)
 {
 	int precision = chc_type_decimal_precision(type), scale = chc_type_decimal_scale(type);
@@ -433,7 +479,16 @@ static int ch_decimal_cell(zval *value, const chc_type *type, bool allow_null, u
 	}
 	if (Z_TYPE_P(value) == IS_ARRAY || Z_TYPE_P(value) == IS_OBJECT || Z_TYPE_P(value) == IS_RESOURCE) return ch_write_error("Decimal insert requires a scalar value (string, int, or float)");
 	if (Z_TYPE_P(value) == IS_FALSE) { memset(out, 0, chc_type_elem_size(type)); return SUCCESS; }
-	string = ch_value_string(value);
+	string = NULL;
+	if (Z_TYPE_P(value) == IS_DOUBLE) {
+		int64_t units;
+		if (ch_decimal_float_units(Z_DVAL_P(value), precision, scale, &units)) {
+			number = (ch_uint128){(uint64_t)units, units < 0 ? UINT64_MAX : 0};
+			goto store;
+		}
+		string = ch_decimal_float_text(Z_DVAL_P(value), scale);
+	}
+	if (!string) string = ch_value_string(value);
 	if (!string) return FAILURE;
 	negative = ZSTR_LEN(string) && ZSTR_VAL(string)[0] == '-';
 	if (ZSTR_LEN(string) && (negative || ZSTR_VAL(string)[0] == '+')) ++i;
@@ -471,11 +526,12 @@ static int ch_decimal_cell(zval *value, const chc_type *type, bool allow_null, u
 		}
 	}
 	if (negative) number = ch_u128_negate(number);
+store:
 	if (chc_type_elem_size(type) == 16) ch_u128_store_le(out, number);
 	else ch_store_le(out, number.lo, chc_type_elem_size(type));
 	result = SUCCESS;
 cleanup:
-	zend_string_release(string);
+	if (string) zend_string_release(string);
 	return result;
 }
 
