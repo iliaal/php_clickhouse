@@ -490,7 +490,7 @@ $ch-&gt;select("SELECT payload FROM events", [], ClickHouse::JSON_AS_OBJECT);</c
 <p>Two methods move rows directly between a ClickHouse table and a PHP stream resource, formatting or parsing the bytes in C so neither path builds a full PHP result array. Both accept these formats: <code>TabSeparated</code> (alias <code>TSV</code>), <code>TabSeparatedWithNames</code> (alias <code>TSVWithNames</code>), <code>CSV</code>, and <code>CSVWithNames</code>.</p>
 
 <h3>Reading: <code>selectToStream()</code></h3>
-<p>Writes query rows to a stream as TSV/CSV, block-by-block, and returns the number of rows written. Dates and datetimes emit ISO strings; <code>Decimal</code> / <code>Int128</code> / <code>UInt128</code> / <code>UUID</code> / <code>IPv4</code> / <code>IPv6</code> emit their string forms. <code>NULL</code> becomes <code>\N</code> in TSV and an unquoted <code>\N</code> in CSV (a real string equal to <code>"\N"</code> is quoted so it can't be misread as NULL).</p>
+<p>Writes query rows to a stream as TSV/CSV, block-by-block, and returns the number of rows written. Dates and datetimes emit ISO strings; <code>Decimal</code> / <code>Int128</code> / <code>UInt128</code> / <code>UUID</code> / <code>IPv4</code> / <code>IPv6</code> emit their string forms. Floats are written with the fewest digits that read back as the same PHP float, whatever the <code>precision</code> setting; round in SQL for fewer. <code>NULL</code> becomes <code>\N</code> in TSV and an unquoted <code>\N</code> in CSV (a real string equal to <code>"\N"</code> is quoted so it can't be misread as NULL).</p>
 <pre><code>$f = fopen("/tmp/events.tsv", "wb");
 $n = $ch-&gt;selectToStream(
     "SELECT id, ts, tag FROM events ORDER BY id",

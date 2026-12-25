@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `selectToStream()` writes floats with the fewest digits that read back the
+  same. It kept 14 by default, so `12345678901234.56` was exported as
+  `12345678901235`. `0.1 + 0.2` is now `0.30000000000000004`, not `0.3`, and
+  `insertFromStream()` refuses that text for a `Decimal` column with a smaller
+  scale. Values from `1e14` to below `1e17` are now written without an
+  exponent.
+
 ### Performance
 
 - Nonempty `Array(UInt8)`, `Array(Int8)` and `Array(Bool)` reads with

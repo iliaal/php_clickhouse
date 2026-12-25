@@ -1,5 +1,5 @@
 --TEST--
-selectToStream() spells NAN, INF, signed zero, and floats as the string conversion does, without a warning
+selectToStream() spells NAN, INF, signed zero, and exponents as PHP does, without a warning
 --EXTENSIONS--
 clickhouse
 --SKIPIF--
@@ -22,5 +22,5 @@ foreach (["TSV", "CSV"] as $format) {
 }
 ?>
 --EXPECT--
-TSV: NAN	INF	-INF	-0	1.5	1.0E+25	0.10000000149012	NAN	-INF	0.3	-1.0E-300
-CSV: NAN,INF,-INF,-0,1.5,1.0E+25,0.10000000149012,NAN,-INF,0.3,-1.0E-300
+TSV: NAN	INF	-INF	-0	1.5	1.0E+25	0.10000000149011612	NAN	-INF	0.30000000000000004	-1.0E-300
+CSV: NAN,INF,-INF,-0,1.5,1.0E+25,0.10000000149011612,NAN,-INF,0.30000000000000004,-1.0E-300
