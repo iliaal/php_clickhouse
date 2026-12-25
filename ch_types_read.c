@@ -541,10 +541,31 @@ static int ch_read_array(zval *out, const chc_type *type, const chc_column *colu
 	size_t begin, end;
 	if (ch_read_array_range(column, row, &begin, &end) == FAILURE) return FAILURE;
 	if (ch_read_array_init(out, end - begin, true, "Array read") == FAILURE) return FAILURE;
+	const chc_type *child = chc_type_child(type, 0);
+	const chc_column *values = column->array.values;
+	chc_kind kind = chc_type_kind(child);
+	/* Byte arrays already have a contiguous one-byte element layout. Check
+	 * the entire range once and keep the ordinary per-element OOM guard.
+	 * Other layouts and exhausted nesting depth use the recursive reader. */
+	if (begin < end && depth + 1 < CH_READ_MAX_DEPTH &&
+		(kind == CHC_UINT8 || kind == CHC_INT8 || kind == CHC_BOOL) &&
+		chc_type_elem_size(child) == 1 && values->layout == CHC_COL_FIXED &&
+		values->fixed.elem_size == 1 && values->fixed.data) {
+		const unsigned char *bytes = (const unsigned char *)values->fixed.data;
+		for (size_t i = begin; i < end; ++i) {
+			zval value;
+			if (ch_read_check_oom() == FAILURE || EG(exception)) return FAILURE;
+			unsigned byte = bytes[i];
+			if (kind == CHC_BOOL) { ZVAL_BOOL(&value, byte != 0); }
+			else { ZVAL_LONG(&value, kind == CHC_INT8 && byte >= 128 ? (zend_long)byte - 256 : (zend_long)byte); }
+			add_next_index_zval(out, &value);
+		}
+		return SUCCESS;
+	}
 	for (size_t i = begin; i < end; ++i) {
 		zval value;
 		if (ch_read_check_oom() == FAILURE) return FAILURE;
-		if (ch_read_value_context(&value, chc_type_child(type, 0), column->array.values, i,
+		if (ch_read_value_context(&value, child, values, i,
 			flags & SC_FETCH_VALUE_FLAGS, depth + 1, true) == FAILURE) return FAILURE;
 		add_next_index_zval(out, &value);
 	}

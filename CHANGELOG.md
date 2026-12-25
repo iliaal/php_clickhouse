@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `selectToStream()` writes floats with the fewest digits that read back the
+  same. It kept 14 by default, so `12345678901234.56` was exported as
+  `12345678901235`. `0.1 + 0.2` is now `0.30000000000000004`, not `0.3`, and
+  `insertFromStream()` refuses that text for a `Decimal` column with a smaller
+  scale. Values from `1e14` to below `1e17` are now written without an
+  exponent.
+
+### Performance
+
+- Nonempty `Array(UInt8)`, `Array(Int8)` and `Array(Bool)` reads with
+  contiguous one-byte elements and available nesting depth convert directly
+  after validating the range, retaining per-element memory-limit checks.
+  On a materialized 8,192-row telemetry table with 32 unsigned readings,
+  32 signed readings and 16 flags per row, query and PHP row conversion
+  took 22.86 ms instead of 38.74 ms (13 alternating pairs, AMD EPYC 9V74
+  Linux x86-64, PHP 8.4.28 NTS, ClickHouse 26.6.2.81, compression off).
+  Mixed rows including a scalar ID and 16 UInt16 readings took 36.87 ms
+  instead of 47.09 ms; returned values and types are unchanged.
+
+## [0.15.3] - 2026-12-24
+
+### Fixed
+
 - A PHP float inserted into a `Decimal` column keeps the digits past its 14th:
   `1234567890123.45` was stored as `1234567890123.4`, and `12345678901234.56`
   as `12345678901235`. Columns whose scale can hold them also store a computed
@@ -17,9 +40,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Floats that PHP prints with an exponent, such as `0.00001` and `1.0e14`, insert
   into `Decimal` columns that can hold them instead of throwing "not a valid
   decimal number".
-- `selectToStream()` writes floats with the fewest digits that read back the
-  same. It kept 14 by default, so `12345678901234.56` was exported as
-  `12345678901235`. `0.1 + 0.2` is now `0.30000000000000004`, not `0.3`.
 - `Enum` labels with escapes read and insert as their real text: a quote no
   longer makes the column unsupported, and `\\` reads as one backslash.
 
@@ -1444,7 +1464,8 @@ own way.
   emits a clear "unsupported" warning. Full Windows build of the
   vendored zstd + absl + lz4 + cityhash is a separate project.
 
-[Unreleased]: https://github.com/iliaal/php_clickhouse/compare/0.15.2...HEAD
+[Unreleased]: https://github.com/iliaal/php_clickhouse/compare/0.15.3...HEAD
+[0.15.3]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.3
 [0.15.2]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.2
 [0.15.1]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.1
 [0.15.0]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.0
