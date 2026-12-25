@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- Nonempty `Array(UInt8)`, `Array(Int8)` and `Array(Bool)` reads with
+  contiguous one-byte elements and available nesting depth convert directly
+  after validating the range, retaining per-element memory-limit checks.
+  On a materialized 8,192-row telemetry table with 32 unsigned readings,
+  32 signed readings and 16 flags per row, query and PHP row conversion
+  took 22.86 ms instead of 38.74 ms (13 alternating pairs, AMD EPYC 9V74
+  Linux x86-64, PHP 8.4.28 NTS, ClickHouse 26.6.2.81, compression off).
+  Mixed rows including a scalar ID and 16 UInt16 readings took 36.87 ms
+  instead of 47.09 ms; returned values and types are unchanged.
+
 ## [0.15.3] - 2026-12-24
 
 ### Fixed
