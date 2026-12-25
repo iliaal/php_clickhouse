@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- Nonempty `Array(UInt8)`, `Array(Int8)` and `Array(Bool)` reads with
+  contiguous one-byte elements and available nesting depth convert directly
+  after validating the range, retaining per-element memory-limit checks.
+  On a materialized 8,192-row telemetry table with 32 unsigned readings,
+  32 signed readings and 16 flags per row, query and PHP row conversion
+  took 22.86 ms instead of 38.74 ms (13 alternating pairs, AMD EPYC 9V74
+  Linux x86-64, PHP 8.4.28 NTS, ClickHouse 26.6.2.81, compression off).
+  Mixed rows including a scalar ID and 16 UInt16 readings took 36.87 ms
+  instead of 47.09 ms; returned values and types are unchanged.
+
+## [0.15.3] - 2026-12-24
+
 ### Fixed
 
 - A PHP float inserted into a `Decimal` column keeps the digits past its 14th:
@@ -27,15 +41,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
-- Nonempty `Array(UInt8)`, `Array(Int8)` and `Array(Bool)` reads with
-  contiguous one-byte elements and available nesting depth convert directly
-  after validating the range, retaining per-element memory-limit checks.
-  On a materialized 8,192-row telemetry table with 32 unsigned readings,
-  32 signed readings and 16 flags per row, query and PHP row conversion
-  took 22.86 ms instead of 38.74 ms (13 alternating pairs, AMD EPYC 9V74
-  Linux x86-64, PHP 8.4.28 NTS, ClickHouse 26.6.2.81, compression off).
-  Mixed rows including a scalar ID and 16 UInt16 readings took 36.87 ms
-  instead of 47.09 ms; returned values and types are unchanged.
 - `insert()` of 100,000 rows with two float prices in `Decimal(18,2)` and `(18,4)`
   took 12.8 ms instead of 71.4 ms (median of 31, PHP 8.3.6, Linux x86-64 Intel
   Xeon @ 2.10GHz). Floats with 16 or 17 digits take about 0.6 us longer each.
@@ -1450,7 +1455,8 @@ own way.
   emits a clear "unsupported" warning. Full Windows build of the
   vendored zstd + absl + lz4 + cityhash is a separate project.
 
-[Unreleased]: https://github.com/iliaal/php_clickhouse/compare/0.15.2...HEAD
+[Unreleased]: https://github.com/iliaal/php_clickhouse/compare/0.15.3...HEAD
+[0.15.3]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.3
 [0.15.2]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.2
 [0.15.1]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.1
 [0.15.0]: https://github.com/iliaal/php_clickhouse/releases/tag/0.15.0
