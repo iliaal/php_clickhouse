@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Linux x86-64, PHP 8.4.28 NTS, ClickHouse 26.6.2.81, compression off).
   Mixed rows including a scalar ID and 16 UInt16 readings took 36.87 ms
   instead of 47.09 ms; returned values and types are unchanged.
+- `select()` and `selectStreamCallback()` store a `LowCardinality` or `Enum` string once per block, for up to 2,048
+  strings per column used twice or more on average. `select()` of 100,000 rows with three `LowCardinality(String)`
+  columns and an `Enum8`: 22.6 -> 20.2 ms, 51.4 -> 37.9 MB (median of 210, PHP 8.3.6, Linux x86-64 Xeon @ 2.80GHz).
 
 ## [0.15.3] - 2026-12-24
 

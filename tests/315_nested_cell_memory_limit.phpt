@@ -40,9 +40,10 @@ $text = str_repeat("x", 48 << 20);
 $cases = [
     "Array(UInt8) of 2^24+1 elements" => one_row("Array(UInt8)", wire_u64($elements) . str_repeat("\0", $elements)),
     /* Key version, offsets, UInt8 keys with additional keys, one 48 MiB
-     * dictionary string, and eight keys that all select it. */
+     * dictionary string and four empty ones, and eight keys that all select
+     * the first. Five strings for eight elements are too many to share. */
     "Array(LowCardinality(String)) of eight 48 MiB strings" => one_row("Array(LowCardinality(String))",
-        wire_u64(1, 8, 1 << 9, 1) . wire_str($text) . wire_u64(8) . str_repeat("\0", 8)),
+        wire_u64(1, 8, 1 << 9, 5) . wire_str($text) . str_repeat(wire_str(""), 4) . wire_u64(8) . str_repeat("\0", 8)),
 ];
 unset($text);
 foreach ($cases as $label => $response) {

@@ -167,9 +167,9 @@ static int ch_result_begin(clickhouse_object *obj, zend_string *sql, zend_string
 
 /* Read conversion invokes no user code, so its errors belong to this query. */
 static int ch_result_read(zval *out, const chc_type *type, const chc_column *column,
-	size_t row, zend_long flags, zend_string *query_id)
+	size_t row, zend_long flags, zend_string *query_id, ch_read_cache *cache)
 {
-	int status = ch_read_value(out, type, column, row, flags, 0);
+	int status = ch_read_value(out, type, column, row, flags, 0, cache);
 	if (status != SUCCESS) ch_annotate_local_exception(query_id);
 	return status;
 }
@@ -252,7 +252,7 @@ static void ch_row_set(zval *row, const char *name, size_t length, zval *cell)
 }
 
 static int ch_result_row(zval *out, const chc_block *block, size_t row,
-	zend_long flags, zval *positional, zend_string *query_id, zend_string *const *keys)
+	zend_long flags, zval *positional, zend_string *query_id, zend_string *const *keys, ch_read_cache *cache)
 {
 	size_t columns = chc_block_n_columns(block);
 	array_init_size(out, (uint32_t)columns);
@@ -261,7 +261,7 @@ static int ch_result_row(zval *out, const chc_block *block, size_t row,
 		zval cell;
 		ZVAL_UNDEF(&cell);
 		if (ch_result_read(&cell, chc_block_column_type(block, col),
-			chc_block_column(block, col), row, flags & SC_FETCH_VALUE_FLAGS, query_id) != SUCCESS) {
+			chc_block_column(block, col), row, flags & SC_FETCH_VALUE_FLAGS, query_id, cache) != SUCCESS) {
 			ch_result_clear(out);
 			if (positional) ch_result_clear(positional);
 			return FAILURE;
@@ -291,15 +291,15 @@ typedef struct {
 } ch_select_context;
 
 static int ch_result_pair(zval *out, const chc_block *block, size_t row,
-	zend_long flags, zend_string *query_id)
+	zend_long flags, zend_string *query_id, ch_read_cache *cache)
 {
 	zval key, value;
 	zend_string *coerced;
 	ZVAL_UNDEF(&key);
 	ZVAL_UNDEF(&value);
 	if (chc_block_n_columns(block) < 2) return ch_result_error("Key pair mode requires at least 2 columns to be present", query_id);
-	if (ch_result_read(&key, chc_block_column_type(block, 0), chc_block_column(block, 0), row, flags, query_id) != SUCCESS ||
-		ch_result_read(&value, chc_block_column_type(block, 1), chc_block_column(block, 1), row, flags, query_id) != SUCCESS) goto fail;
+	if (ch_result_read(&key, chc_block_column_type(block, 0), chc_block_column(block, 0), row, flags, query_id, cache) != SUCCESS ||
+		ch_result_read(&value, chc_block_column_type(block, 1), chc_block_column(block, 1), row, flags, query_id, cache) != SUCCESS) goto fail;
 	if (Z_TYPE(key) == IS_ARRAY || Z_TYPE(key) == IS_OBJECT) {
 		ch_result_error("Key pair mode requires a scalar key column", query_id);
 		goto fail;
@@ -328,7 +328,7 @@ static ch_block_action ch_collect_rows(clickhouse_object *obj, chc_block **owned
 	if (result->flags & SC_FETCH_ONE) {
 		if (!result->fetched_one && rows && columns) {
 			if (ch_result_read(result->out, chc_block_column_type(block, 0),
-				chc_block_column(block, 0), 0, result->flags, result->query_id) != SUCCESS) return CH_BLOCK_FAIL;
+				chc_block_column(block, 0), 0, result->flags, result->query_id, NULL) != SUCCESS) return CH_BLOCK_FAIL;
 			result->fetched_one = true;
 		}
 		return CH_BLOCK_CONTINUE;
@@ -347,6 +347,7 @@ static ch_block_action ch_collect_rows(clickhouse_object *obj, chc_block **owned
 		zend_hash_destroy(&names);
 		if (result->positional_active) array_init(result->positional);
 	}
+	ch_read_cache cache = {0};
 	zend_string **keys = NULL;
 	size_t key_count = 0;
 	ch_block_action action = CH_BLOCK_FAIL;
@@ -370,20 +371,21 @@ static ch_block_action ch_collect_rows(clickhouse_object *obj, chc_block **owned
 		ZVAL_UNDEF(&value);
 		ZVAL_UNDEF(&positional);
 		if (result->flags & SC_FETCH_KEY_PAIR) {
-			if (ch_result_pair(result->out, block, row, result->flags, result->query_id) == FAILURE) goto done;
+			if (ch_result_pair(result->out, block, row, result->flags, result->query_id, &cache) == FAILURE) goto done;
 			continue;
 		}
 		if (result->flags & SC_FETCH_COLUMN) {
 			if (columns && ch_result_read(&value, chc_block_column_type(block, 0),
-				chc_block_column(block, 0), row, result->flags, result->query_id) != SUCCESS) goto done;
+				chc_block_column(block, 0), row, result->flags, result->query_id, &cache) != SUCCESS) goto done;
 			if (!columns) ZVAL_NULL(&value);
 		} else if (ch_result_row(&value, block, row, result->flags,
-			result->positional_active ? &positional : NULL, result->query_id, keys) == FAILURE) goto done;
+			result->positional_active ? &positional : NULL, result->query_id, keys, &cache) == FAILURE) goto done;
 		if (result->positional_active && !(result->flags & SC_FETCH_COLUMN)) add_next_index_zval(result->positional, &positional);
 		add_next_index_zval(result->out, &value);
 	}
 	action = CH_BLOCK_CONTINUE;
 done:
+	ch_read_cache_clear(&cache);
 	if (keys) {
 		for (size_t i = 0; i < key_count; ++i) zend_string_release(keys[i]);
 		efree(keys);
@@ -707,13 +709,15 @@ static ch_block_action ch_callback_rows(clickhouse_object *obj, chc_block **owne
 	size_t rows = chc_block_n_rows(block);
 	if (!rows || !chc_block_n_columns(block)) return CH_BLOCK_CONTINUE;
 	if (ch_result_block(obj, block, &result->blocks) == FAILURE) return CH_BLOCK_FAIL;
+	ch_read_cache cache = {0};
+	ch_block_action action = CH_BLOCK_FAIL;
 	for (size_t row = 0; row < rows; ++row) {
 		zval argument, retval;
 		int status;
 		bool stop;
 		ZVAL_UNDEF(&argument);
 		ZVAL_UNDEF(&retval);
-		if (ch_result_row(&argument, block, row, result->flags, NULL, result->query_id, NULL) == FAILURE) return CH_BLOCK_FAIL;
+		if (ch_result_row(&argument, block, row, result->flags, NULL, result->query_id, NULL, &cache) == FAILURE) goto done;
 		status = call_user_function(NULL, NULL, &result->callback, &retval, 1, &argument);
 		stop = Z_TYPE(retval) == IS_FALSE;
 		zval_ptr_dtor(&argument);
@@ -721,11 +725,14 @@ static ch_block_action ch_callback_rows(clickhouse_object *obj, chc_block **owne
 		if (status == FAILURE || EG(exception) || Z_TYPE(retval) == IS_UNDEF) {
 			ch_failure_set(obj, -1, ZEND_STRL("row callback aborted query"));
 			ch_result_error("row callback aborted query", result->query_id);
-			return CH_BLOCK_FAIL;
+			goto done;
 		}
-		if (stop) return CH_BLOCK_CANCEL;
+		if (stop) { action = CH_BLOCK_CANCEL; goto done; }
 	}
-	return CH_BLOCK_CONTINUE;
+	action = CH_BLOCK_CONTINUE;
+done:
+	ch_read_cache_clear(&cache);
+	return action;
 }
 
 CH_METHOD(selectStreamCallback)
@@ -790,7 +797,7 @@ CH_PLAIN_METHOD(ClickHouseRowIterator, current)
 	if (zend_parse_parameters_none() == FAILURE) return;
 	iter = Z_CLICKHOUSE_ITER_P(getThis());
 	if (iter->block_idx >= iter->block_count || iter->row_idx >= chc_block_n_rows(iter->blocks[iter->block_idx])) RETURN_NULL();
-	ch_result_row(return_value, iter->blocks[iter->block_idx], iter->row_idx, iter->fetch_mode, NULL, NULL, NULL);
+	ch_result_row(return_value, iter->blocks[iter->block_idx], iter->row_idx, iter->fetch_mode, NULL, NULL, NULL, NULL);
 }
 
 PHP_METHOD(ClickHouseRowIterator, key)
@@ -983,7 +990,7 @@ static ch_block_action ch_stream_rows(clickhouse_object *obj, chc_block **owned,
 			ZVAL_UNDEF(&cell);
 			if (col) smart_str_appendc(&result->buffer, separator);
 			if (ch_result_read(&cell, chc_block_column_type(block, col), chc_block_column(block, col),
-				row, SC_FETCH_DATE_AS_STRINGS, result->query_id) != SUCCESS) return CH_BLOCK_FAIL;
+				row, SC_FETCH_DATE_AS_STRINGS, result->query_id, NULL) != SUCCESS) return CH_BLOCK_FAIL;
 			status = ch_stream_append_cell(&result->buffer, &cell, result->format);
 			zval_ptr_dtor(&cell);
 			if (status == FAILURE) return CH_BLOCK_FAIL;
