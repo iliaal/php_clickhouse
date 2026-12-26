@@ -48,7 +48,8 @@ function fetch(array $blocks, int $flags = 0, string $method = "select"): array 
             $rows = [];
             if ($method === "callback") {
                 $client->selectStreamCallback("SELECT * FROM t", function ($row) use (&$rows) { $rows[] = $row; });
-            } elseif ($method === "statement") $rows = $client->selectStatement("SELECT * FROM t", [], "", [], $flags)->toArray();
+            } elseif ($method === "stream") $rows = iterator_to_array($client->selectStream("SELECT * FROM t", [], "", [], $flags));
+            elseif ($method === "statement") $rows = $client->selectStatement("SELECT * FROM t", [], "", [], $flags)->toArray();
             else $rows = $client->select("SELECT * FROM t", [], $flags);
             return [$rows, memory_get_usage() - $before];
         });
@@ -84,6 +85,7 @@ $strings = function ($p) use ($dictionary) {
 };
 check("LowCardinality(String)", $strings, $cell);
 check("selectStreamCallback", $strings, $cell, 0, 3, true, "callback");
+check("selectStream", $strings, $cell, 0, 3, true, "stream");
 check("LowCardinality(Nullable(String))", function ($p) {
     return [["x", "LowCardinality(Nullable(String))", lc(["", $p . "b", $p . "c"], cycle(3))]];
 }, function ($p, $i) use ($abc) { return ["x" => $i % 3 ? $p . $abc[$i % 3] : null]; });
@@ -160,6 +162,7 @@ foreach (["one", "two"] as $block) {
 echo "six columns, two blocks: ", fetch($blocks)[0] === $expected ? "ok" : "bad data", "\n";
 echo "statement: ", fetch($blocks, 0, "statement")[0] === $expected ? "ok" : "bad data", "\n";
 echo "callback: ", fetch($blocks, 0, "callback")[0] === $expected ? "ok" : "bad data", "\n";
+echo "stream: ", fetch($blocks, 0, "stream")[0] === $expected ? "ok" : "bad data", "\n";
 
 $column = ["x", "LowCardinality(String)", lc(["red", "blue"], cycle(2))];
 list($keyed) = fetch([[$column, ["n", "UInt8", bytes(cycle(200))]]], ClickHouse::FETCH_KEY_PAIR);
@@ -168,7 +171,6 @@ echo "key pair keys: ", json_encode($keyed), "\n";
 /* Reads that do not share strings. */
 $unshared = [
     "FETCH_ONE" => function ($client) { return $client->select("SELECT * FROM t", [], ClickHouse::FETCH_ONE); },
-    "selectStream" => function ($client) { return implode(" ", iterator_to_array($client->selectStream("SELECT * FROM t"))[ROWS - 1]); },
     "selectToStream" => function ($client) {
         $stream = fopen("php://memory", "w+");
         $client->selectToStream("SELECT * FROM t", [], $stream);
@@ -207,6 +209,7 @@ echo "edited: ", $rows[0]["x"], " ", $rows[2]["x"], " ", $rows[4]["x"], "\n";
 --EXPECT--
 LowCardinality(String): shared
 selectStreamCallback: shared
+selectStream: shared
 LowCardinality(Nullable(String)): shared
 LowCardinality(FixedString): shared
 Enum8: shared
@@ -228,9 +231,9 @@ FETCH_KEY_PAIR values: shared
 six columns, two blocks: ok
 statement: ok
 callback: ok
+stream: ok
 key pair keys: {"red":46,"blue":47}
 FETCH_ONE: red
-selectStream: blue b
 selectToStream: blue b
 stopped: red,blue,red
 thrown: red

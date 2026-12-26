@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `selectStream()` and `selectStreamCallback()` rows of a block share their column names, and `selectStream()` rows also share
+  repeated `LowCardinality` and `Enum` strings, as `select()` rows do. 100,000 rows of eight columns: `foreach` 43.5 -> 31.0 ms,
+  callback 52.7 -> 40.8 ms, `iterator_to_array()` 85.0 -> 43.7 MB (median of 45, PHP 8.3.6, Linux x86-64 Xeon @ 2.10GHz).
 - Nonempty `Array(UInt16)` and `Array(Int16)` reads with contiguous
   two-byte elements and available nesting depth convert directly to PHP
   integers, retaining per-element memory-limit checks and the ordinary

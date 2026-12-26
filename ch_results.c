@@ -30,6 +30,10 @@ typedef struct {
 	size_t block_count, block_capacity, block_idx, row_idx, buffered_estimate;
 	uint64_t cumulative_row_idx, total_rows;
 	zend_long fetch_mode;
+	/* Names and repeated strings of the block current() last read a row from. */
+	const chc_block *shared_block;
+	zend_string **keys;
+	ch_read_cache cache;
 	zend_object std;
 } clickhouse_iter_object;
 
@@ -58,6 +62,43 @@ static inline clickhouse_statement_object *clickhouse_statement_from_obj(zend_ob
 #define Z_CLICKHOUSE_ITER_P(zv) clickhouse_iter_from_obj(Z_OBJ_P(zv))
 #define Z_CLICKHOUSE_STATEMENT_P(zv) clickhouse_statement_from_obj(Z_OBJ_P(zv))
 
+/* One Zend key per column, so a block's rows can share them even after the
+ * block that supplied the names is freed. NULL on a deferred memory_limit
+ * error. */
+static zend_string **ch_row_keys(const chc_block *block)
+{
+	size_t columns = chc_block_n_columns(block);
+	if (ch_zend_oom()) return NULL;
+	zend_string **keys = safe_emalloc(columns, sizeof(*keys), 0);
+	for (size_t col = 0; col < columns; ++col) {
+		size_t length;
+		const char *name;
+		if (ch_zend_oom()) {
+			while (col) zend_string_release(keys[--col]);
+			efree(keys);
+			return NULL;
+		}
+		name = chc_block_column_name(block, col, &length);
+		keys[col] = zend_string_init(name, length, 0);
+	}
+	return keys;
+}
+
+static void ch_row_keys_free(zend_string **keys, size_t columns)
+{
+	if (!keys) return;
+	for (size_t col = 0; col < columns; ++col) zend_string_release(keys[col]);
+	efree(keys);
+}
+
+static void ch_iter_unshare(clickhouse_iter_object *iter)
+{
+	ch_read_cache_clear(&iter->cache);
+	ch_row_keys_free(iter->keys, chc_block_n_columns(iter->shared_block));
+	iter->keys = NULL;
+	iter->shared_block = NULL;
+}
+
 static zend_object *clickhouse_iter_create_object(zend_class_entry *ce)
 {
 	clickhouse_iter_object *iter = zend_object_alloc(sizeof(*iter), ce);
@@ -71,6 +112,7 @@ static zend_object *clickhouse_iter_create_object(zend_class_entry *ce)
 static void clickhouse_iter_free_obj(zend_object *object)
 {
 	clickhouse_iter_object *iter = clickhouse_iter_from_obj(object);
+	ch_iter_unshare(iter);
 	for (size_t i = 0; i < iter->block_count; ++i) chc_block_destroy(iter->blocks[i], &ch_php_allocator);
 	if (iter->blocks) efree(iter->blocks);
 	zend_object_std_dtor(&iter->std);
@@ -349,20 +391,10 @@ static ch_block_action ch_collect_rows(clickhouse_object *obj, chc_block **owned
 	}
 	ch_read_cache cache = {0};
 	zend_string **keys = NULL;
-	size_t key_count = 0;
 	ch_block_action action = CH_BLOCK_FAIL;
-	/* Materialized rows can share the same Zend keys even after the block
-	 * that supplied the names is freed. Single rows do not benefit. */
-	if (rows > 1 && columns && !(result->flags & (SC_FETCH_KEY_PAIR | SC_FETCH_COLUMN))) {
-		if (ch_zend_oom()) return CH_BLOCK_FAIL;
-		keys = safe_emalloc(columns, sizeof(*keys), 0);
-		while (key_count < columns) {
-			if (ch_zend_oom()) goto done;
-			size_t length;
-			const char *name = chc_block_column_name(block, key_count, &length);
-			keys[key_count++] = zend_string_init(name, length, 0);
-		}
-	}
+	/* Single rows do not benefit. */
+	if (rows > 1 && columns && !(result->flags & (SC_FETCH_KEY_PAIR | SC_FETCH_COLUMN))
+		&& !(keys = ch_row_keys(block))) return CH_BLOCK_FAIL;
 	for (size_t row = 0; row < rows; ++row) {
 		zval value, positional;
 		/* Rows convert without returning to the VM, which raises a deferred
@@ -386,10 +418,7 @@ static ch_block_action ch_collect_rows(clickhouse_object *obj, chc_block **owned
 	action = CH_BLOCK_CONTINUE;
 done:
 	ch_read_cache_clear(&cache);
-	if (keys) {
-		for (size_t i = 0; i < key_count; ++i) zend_string_release(keys[i]);
-		efree(keys);
-	}
+	ch_row_keys_free(keys, columns);
 	return action;
 }
 
@@ -709,6 +738,8 @@ static ch_block_action ch_callback_rows(clickhouse_object *obj, chc_block **owne
 	size_t rows = chc_block_n_rows(block);
 	if (!rows || !chc_block_n_columns(block)) return CH_BLOCK_CONTINUE;
 	if (ch_result_block(obj, block, &result->blocks) == FAILURE) return CH_BLOCK_FAIL;
+	zend_string **keys = NULL;
+	if (rows > 1 && !(keys = ch_row_keys(block))) return CH_BLOCK_FAIL;
 	ch_read_cache cache = {0};
 	ch_block_action action = CH_BLOCK_FAIL;
 	for (size_t row = 0; row < rows; ++row) {
@@ -717,7 +748,7 @@ static ch_block_action ch_callback_rows(clickhouse_object *obj, chc_block **owne
 		bool stop;
 		ZVAL_UNDEF(&argument);
 		ZVAL_UNDEF(&retval);
-		if (ch_result_row(&argument, block, row, result->flags, NULL, result->query_id, NULL, &cache) == FAILURE) goto done;
+		if (ch_result_row(&argument, block, row, result->flags, NULL, result->query_id, keys, &cache) == FAILURE) goto done;
 		status = call_user_function(NULL, NULL, &result->callback, &retval, 1, &argument);
 		stop = Z_TYPE(retval) == IS_FALSE;
 		zval_ptr_dtor(&argument);
@@ -732,6 +763,7 @@ static ch_block_action ch_callback_rows(clickhouse_object *obj, chc_block **owne
 	action = CH_BLOCK_CONTINUE;
 done:
 	ch_read_cache_clear(&cache);
+	ch_row_keys_free(keys, chc_block_n_columns(block));
 	return action;
 }
 
@@ -794,10 +826,17 @@ PHP_METHOD(ClickHouseRowIterator, valid)
 CH_PLAIN_METHOD(ClickHouseRowIterator, current)
 {
 	clickhouse_iter_object *iter;
+	const chc_block *block;
 	if (zend_parse_parameters_none() == FAILURE) return;
 	iter = Z_CLICKHOUSE_ITER_P(getThis());
 	if (iter->block_idx >= iter->block_count || iter->row_idx >= chc_block_n_rows(iter->blocks[iter->block_idx])) RETURN_NULL();
-	ch_result_row(return_value, iter->blocks[iter->block_idx], iter->row_idx, iter->fetch_mode, NULL, NULL, NULL, NULL);
+	block = iter->blocks[iter->block_idx];
+	if (iter->shared_block != block) {
+		ch_iter_unshare(iter);
+		iter->shared_block = block;
+		if (chc_block_n_rows(block) > 1) iter->keys = ch_row_keys(block);
+	}
+	ch_result_row(return_value, block, iter->row_idx, iter->fetch_mode, NULL, NULL, iter->keys, &iter->cache);
 }
 
 PHP_METHOD(ClickHouseRowIterator, key)
