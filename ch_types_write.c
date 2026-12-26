@@ -353,7 +353,7 @@ static void ch_allocate_fixed(ch_owned_column *column, size_t width)
 	column->column.fixed.elem_size = width;
 }
 
-static int ch_string_append(ch_owned_column *column, size_t row, const char *text, size_t length)
+static zend_always_inline int ch_string_append(ch_owned_column *column, size_t row, const char *text, size_t length)
 {
 	size_t used = row ? (size_t)column->offsets[row - 1] : 0;
 	size_t needed;
@@ -373,6 +373,23 @@ static int ch_string_append(ch_owned_column *column, size_t row, const char *tex
 	column->column.str.data = column->data;
 	column->column.str.bytes = needed;
 	return SUCCESS;
+}
+
+static void ch_allocate_strings(ch_owned_column *column)
+{
+	column->offsets = safe_emalloc(column->column.n_rows, sizeof(*column->offsets), 1);
+	column->column.layout = CHC_COL_STRING;
+	column->column.str.offsets = column->offsets;
+}
+
+static zend_always_inline int ch_string_cell(ch_owned_column *column, size_t row, zval *value, bool allow_null)
+{
+	zend_string *string;
+	int result;
+	CH_WRITE_TRY(ch_strict_string(value, "String", allow_null, &string));
+	result = ch_string_append(column, row, ZSTR_VAL(string), ZSTR_LEN(string));
+	zend_string_release(string);
+	return result;
 }
 
 static int ch_parse_wide(const char *text, size_t length, const char *label, ch_uint128 *out)
@@ -909,18 +926,32 @@ static int ch_fixed_cell(zval *value, const chc_type *type, bool allow_null, uin
 	return SUCCESS;
 }
 
+/* Types whose cells ch_fixed_cell() writes one at a time. */
+static bool ch_fixed_kind(chc_kind kind)
+{
+	switch (kind) {
+		case CHC_INT8: case CHC_INT16: case CHC_INT32: case CHC_INT64: case CHC_INT128:
+		case CHC_UINT8: case CHC_UINT16: case CHC_UINT32: case CHC_UINT64: case CHC_UINT128:
+		case CHC_FLOAT32: case CHC_FLOAT64: case CHC_BOOL:
+		case CHC_DATE: case CHC_DATE32: case CHC_DATETIME: case CHC_DATETIME64: case CHC_TIME: case CHC_TIME64:
+		case CHC_UUID: case CHC_IPV4: case CHC_IPV6:
+		case CHC_DECIMAL32: case CHC_DECIMAL64: case CHC_DECIMAL128:
+		case CHC_FIXED_STRING:
+			return true;
+		default: return false;
+	}
+}
+
 static int ch_build_strings(ch_owned_column *column, bool json, bool allow_null)
 {
 	zval *value;
 	size_t row = 0;
-	column->offsets = safe_emalloc(column->column.n_rows, sizeof(*column->offsets), 1);
-	column->column.layout = CHC_COL_STRING;
-	column->column.str.offsets = column->offsets;
+	ch_allocate_strings(column);
 	ZEND_HASH_FOREACH_VAL(Z_ARRVAL(column->values), value) {
 		zend_string *string = NULL;
 		int result;
-		if (!json) { CH_WRITE_TRY(ch_strict_string(value, "String", allow_null, &string)); }
-		else if (Z_TYPE_P(value) == IS_ARRAY || Z_TYPE_P(value) == IS_OBJECT) {
+		if (!json) { CH_WRITE_TRY(ch_string_cell(column, row++, value, allow_null)); continue; }
+		if (Z_TYPE_P(value) == IS_ARRAY || Z_TYPE_P(value) == IS_OBJECT) {
 			smart_str buffer = {0};
 			if (php_json_encode(&buffer, value, 0) == FAILURE || EG(exception)) {
 				smart_str_free(&buffer);
@@ -961,6 +992,46 @@ static int ch_build_strings(ch_owned_column *column, bool json, bool allow_null)
 static int ch_build_column_inner(ch_owned_column **out, const chc_type *type,
 	HashTable *values, unsigned depth, bool allow_null, const ch_value_groups *groups);
 
+/* Whether Array elements of this type can be converted from the rows that hold
+ * them, and if so where each row ends. A reference or the live symbol table can
+ * change while an element's __toString() runs, so those rows are copied first,
+ * as are rows that are not arrays, which the copy loop rejects. */
+static bool ch_array_in_place(const chc_type *inner, unsigned depth, HashTable *rows, uint64_t *ends)
+{
+	zval *row, *entry;
+	uint64_t total = 0;
+	chc_kind kind = chc_type_kind(inner);
+	if (depth + 1 >= CH_CONVERT_DEPTH || (kind != CHC_STRING && !ch_fixed_kind(kind))) return false;
+	ZEND_HASH_FOREACH_VAL(rows, row) {
+		if (Z_TYPE_P(row) != IS_ARRAY || Z_ARRVAL_P(row) == &EG(symbol_table)) return false;
+		/* Rows can share one array, so the total can pass what size_t holds. */
+		total += zend_hash_num_elements(Z_ARRVAL_P(row));
+		if (total > HT_MAX_SIZE) return false;
+		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(row), entry) {
+			if (Z_ISREF_P(entry) || Z_TYPE_P(entry) == IS_INDIRECT) return false;
+		} ZEND_HASH_FOREACH_END();
+		*ends++ = total;
+	} ZEND_HASH_FOREACH_END();
+	return true;
+}
+
+static int ch_build_array_cells(ch_owned_column *column, const chc_type *type, HashTable *rows, bool allow_null)
+{
+	bool strings = chc_type_kind(type) == CHC_STRING;
+	size_t width = chc_type_elem_size(type), cell = 0;
+	zval *row, *entry;
+	column->type = type;
+	if (strings) ch_allocate_strings(column);
+	else ch_allocate_fixed(column, width);
+	ZEND_HASH_FOREACH_VAL(rows, row) {
+		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(row), entry) {
+			if (strings) { CH_WRITE_TRY(ch_string_cell(column, cell++, entry, allow_null)); }
+			else { CH_WRITE_TRY(ch_fixed_cell(entry, type, allow_null, (uint8_t *)column->data + cell++ * width)); }
+		} ZEND_HASH_FOREACH_END();
+	} ZEND_HASH_FOREACH_END();
+	return SUCCESS;
+}
+
 static int ch_build_array(ch_owned_column *column, const chc_type *type, unsigned depth, bool allow_null)
 {
 	const chc_type *inner = chc_type_child(type, 0);
@@ -971,6 +1042,12 @@ static int ch_build_array(ch_owned_column *column, const chc_type *type, unsigne
 	if (chc_type_kind(inner) == CHC_ARRAY) return ch_write_error("Multidimensional Arrays are not supported for insert (Array(Array(...))); select of nested arrays works. Flatten the data or use a single-level Array column.");
 	column->offsets = safe_emalloc(column->column.n_rows, sizeof(*column->offsets), 1);
 	ch_allocate_children(column, 1);
+	if (ch_array_in_place(inner, depth, Z_ARRVAL(column->values), column->offsets)) {
+		size_t rows = column->column.n_rows;
+		ch_new_column(&column->children[0], rows ? (size_t)column->offsets[rows - 1] : 0);
+		CH_WRITE_TRY(ch_build_array_cells(column->children[0], inner, Z_ARRVAL(column->values), allow_null));
+		goto done;
+	}
 	array_init(&column->temporary);
 	ZEND_HASH_FOREACH_VAL(Z_ARRVAL(column->values), value) {
 		zval *entry;
@@ -984,6 +1061,7 @@ static int ch_build_array(ch_owned_column *column, const chc_type *type, unsigne
 	groups.ends = column->offsets;
 	groups.count = column->column.n_rows;
 	CH_WRITE_TRY(ch_build_column_inner(&column->children[0], inner, Z_ARRVAL(column->temporary), depth + 1, allow_null, &groups));
+done:
 	column->column.layout = CHC_COL_ARRAY;
 	column->column.array.offsets = column->offsets;
 	column->column.array.values = &column->children[0]->column;
@@ -1414,23 +1492,17 @@ static int ch_fill_column(ch_owned_column *column, const chc_type *type,
 	kind = chc_type_kind(type);
 	column->type = type;
 	ch_copy_values(&column->values, values);
+	if (ch_fixed_kind(kind)) {
+		size_t width = chc_type_elem_size(type);
+		if (!width) return ch_write_error("Invalid FixedString width");
+		ch_allocate_fixed(column, width);
+		ZEND_HASH_FOREACH_VAL(Z_ARRVAL(column->values), value) {
+			CH_WRITE_TRY(ch_fixed_cell(value, type, allow_null, (uint8_t *)column->data + row++ * width));
+		} ZEND_HASH_FOREACH_END();
+		ch_release_values(column);
+		return SUCCESS;
+	}
 	switch (kind) {
-		case CHC_INT8: case CHC_INT16: case CHC_INT32: case CHC_INT64: case CHC_INT128:
-		case CHC_UINT8: case CHC_UINT16: case CHC_UINT32: case CHC_UINT64: case CHC_UINT128:
-		case CHC_FLOAT32: case CHC_FLOAT64: case CHC_BOOL:
-		case CHC_DATE: case CHC_DATE32: case CHC_DATETIME: case CHC_DATETIME64: case CHC_TIME: case CHC_TIME64:
-		case CHC_UUID: case CHC_IPV4: case CHC_IPV6:
-		case CHC_DECIMAL32: case CHC_DECIMAL64: case CHC_DECIMAL128:
-		case CHC_FIXED_STRING: {
-			size_t width = chc_type_elem_size(type);
-			if (!width) { result = ch_write_error("Invalid FixedString width"); break; }
-			ch_allocate_fixed(column, width);
-			ZEND_HASH_FOREACH_VAL(Z_ARRVAL(column->values), value) {
-				result = ch_fixed_cell(value, type, allow_null, (uint8_t *)column->data + row++ * width);
-				if (result != SUCCESS) break;
-			} ZEND_HASH_FOREACH_END();
-			break;
-		}
 		case CHC_ENUM8: case CHC_ENUM16: result = ch_build_enums(column, type, allow_null); break;
 		case CHC_STRING: result = ch_build_strings(column, false, allow_null); break;
 		case CHC_JSON: result = ch_build_strings(column, true, allow_null); break;
