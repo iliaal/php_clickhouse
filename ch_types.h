@@ -24,9 +24,25 @@ typedef struct ch_owned_column ch_owned_column;
 #define CH_TYPE_LOCAL_ERROR (-2)
 #define CH_TYPE_JSON_CALLBACK_ERROR (-3)
 
-/* Output is one PHP value; callers own row/result shaping. */
+/* Strings of the LowCardinality dictionaries and Enum names in one block, so
+ * its cells can share them. Zero-initialize, and clear before the block goes. */
+typedef struct {
+	const chc_column *column;
+	zend_string **strings;
+	size_t count;
+} ch_read_cache_entry;
+
+typedef struct {
+	ch_read_cache_entry *entries;
+	size_t count, capacity, last;
+} ch_read_cache;
+
+void ch_read_cache_clear(ch_read_cache *cache);
+
+/* Output is one PHP value; callers own row/result shaping. The cache is
+ * optional, and one cache serves one block read with one set of flags. */
 int ch_read_value(zval *out, const chc_type *type, const chc_column *column,
-                 size_t row, zend_long flags, unsigned depth);
+                 size_t row, zend_long flags, unsigned depth, ch_read_cache *cache);
 
 /* The returned tree owns data and its normalized outgoing type. Returns SUCCESS,
  * CH_TYPE_LOCAL_ERROR, FAILURE for Stringable, or CH_TYPE_JSON_CALLBACK_ERROR. */

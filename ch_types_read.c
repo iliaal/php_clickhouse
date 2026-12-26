@@ -33,10 +33,10 @@
 #include <arpa/inet.h>
 #endif
 
-enum { CH_READ_MAX_DEPTH = 32, CH_READ_MAX_JSON_BYTES = 16 * 1024 * 1024 };
+enum { CH_READ_MAX_DEPTH = 32, CH_READ_MAX_JSON_BYTES = 16 * 1024 * 1024, CH_READ_MAX_SHARED = 2048 };
 
 static int ch_read_value_context(zval *out, const chc_type *type, const chc_column *column,
-	size_t row, zend_long flags, unsigned depth, bool sliced);
+	size_t row, zend_long flags, unsigned depth, bool sliced, ch_read_cache *cache);
 
 static int ch_read_error(const char *message)
 {
@@ -413,8 +413,52 @@ static void ch_read_ipv6(zval *out, const unsigned char *bytes)
 	ZVAL_STRINGL(out, buffer, length);
 }
 
+/* Slot for one of the column's count strings, or NULL when they are not shared.
+ * Shared strings end up scattered between the rows, so with many of them the
+ * cache misses cost more than the copies: on a Xeon, 4,000 strings broke even
+ * and 8,000 were about a third slower. */
+static zend_string **ch_read_cache_slot(ch_read_cache *cache, const chc_column *column,
+	size_t count, size_t index)
+{
+	if (count > CH_READ_MAX_SHARED || count > column->n_rows / 2) return NULL;
+	/* Array elements repeat the last column, and rows visit columns in order,
+	 * so the search from the last hit normally ends at its first or second step. */
+	size_t at = cache->last;
+	for (size_t i = 0; i < cache->count; ++i) {
+		if (cache->entries[at].column == column) {
+			cache->last = at;
+			return &cache->entries[at].strings[index];
+		}
+		if (++at == cache->count) at = 0;
+	}
+	if (cache->count == cache->capacity) {
+		size_t capacity = cache->capacity ? cache->capacity * 2 : 4;
+		cache->entries = safe_erealloc(cache->entries, capacity, sizeof(*cache->entries), 0);
+		cache->capacity = capacity;
+	}
+	ch_read_cache_entry *entry = &cache->entries[cache->count];
+	entry->column = column;
+	entry->count = count;
+	entry->strings = ecalloc(count, sizeof(*entry->strings));
+	cache->last = cache->count++;
+	return &entry->strings[index];
+}
+
+void ch_read_cache_clear(ch_read_cache *cache)
+{
+	for (size_t i = 0; i < cache->count; ++i) {
+		ch_read_cache_entry *entry = &cache->entries[i];
+		for (size_t j = 0; j < entry->count; ++j) {
+			if (entry->strings[j]) zend_string_release(entry->strings[j]);
+		}
+		efree(entry->strings);
+	}
+	if (cache->entries) efree(cache->entries);
+	memset(cache, 0, sizeof(*cache));
+}
+
 static int ch_read_scalar(zval *out, const chc_type *type, const chc_column *column,
-	size_t row, zend_long flags)
+	size_t row, zend_long flags, ch_read_cache *cache)
 {
 	const unsigned char *bytes;
 	size_t width = chc_type_elem_size(type);
@@ -470,10 +514,13 @@ static int ch_read_scalar(zval *out, const chc_type *type, const chc_column *col
 	case CHC_ENUM8: case CHC_ENUM16: {
 		size_t index = chc_type_enum_find(type, ch_read_i64(bytes, width));
 		if (index == SIZE_MAX) return ch_read_error("Invalid Enum value");
+		zend_string **slot = cache ? ch_read_cache_slot(cache, column, chc_type_enum_count(type), index) : NULL;
+		if (slot && *slot) { ZVAL_STR_COPY(out, *slot); return SUCCESS; }
 		const char *name;
 		size_t length;
 		chc_type_enum_at(type, index, &name, &length, NULL);
 		ZVAL_STRINGL(out, name, length);
+		if (slot) *slot = zend_string_copy(Z_STR_P(out));
 		return SUCCESS;
 	}
 	default:
@@ -536,7 +583,7 @@ static int ch_read_array_range(const chc_column *column, size_t row, size_t *beg
 }
 
 static int ch_read_array(zval *out, const chc_type *type, const chc_column *column,
-	size_t row, zend_long flags, unsigned depth)
+	size_t row, zend_long flags, unsigned depth, ch_read_cache *cache)
 {
 	size_t begin, end;
 	if (ch_read_array_range(column, row, &begin, &end) == FAILURE) return FAILURE;
@@ -566,14 +613,14 @@ static int ch_read_array(zval *out, const chc_type *type, const chc_column *colu
 		zval value;
 		if (ch_read_check_oom() == FAILURE) return FAILURE;
 		if (ch_read_value_context(&value, child, values, i,
-			flags & SC_FETCH_VALUE_FLAGS, depth + 1, true) == FAILURE) return FAILURE;
+			flags & SC_FETCH_VALUE_FLAGS, depth + 1, true, cache) == FAILURE) return FAILURE;
 		add_next_index_zval(out, &value);
 	}
 	return SUCCESS;
 }
 
 static int ch_read_tuple(zval *out, const chc_type *type, const chc_column *column,
-	size_t row, zend_long flags, unsigned depth, bool sliced)
+	size_t row, zend_long flags, unsigned depth, bool sliced, ch_read_cache *cache)
 {
 	size_t arity = chc_type_n_children(type);
 	if (column->layout != CHC_COL_TUPLE || column->tuple.arity != arity ||
@@ -582,14 +629,14 @@ static int ch_read_tuple(zval *out, const chc_type *type, const chc_column *colu
 	for (size_t i = 0; i < arity; ++i) {
 		zval value;
 		if (ch_read_value_context(&value, chc_type_child(type, i), column->tuple.children[i], row,
-			flags & SC_FETCH_VALUE_FLAGS, depth + 1, sliced) == FAILURE) return FAILURE;
+			flags & SC_FETCH_VALUE_FLAGS, depth + 1, sliced, cache) == FAILURE) return FAILURE;
 		add_next_index_zval(out, &value);
 	}
 	return SUCCESS;
 }
 
 static int ch_read_lc(zval *out, const chc_type *type, const chc_column *column,
-	size_t row, zend_long flags, bool sliced)
+	size_t row, zend_long flags, bool sliced, ch_read_cache *cache)
 {
 	const chc_type *inner = chc_type_child(type, 0);
 	bool nullable = chc_type_kind(inner) == CHC_NULLABLE;
@@ -622,7 +669,11 @@ static int ch_read_lc(zval *out, const chc_type *type, const chc_column *column,
 		if (ch_read_string_view(dictionary, (size_t)key, &bytes, &length) == FAILURE) return FAILURE;
 		if (!length) { ZVAL_NULL(out); return SUCCESS; }
 	}
-	return ch_read_string(out, inner, dictionary, (size_t)key, flags);
+	zend_string **slot = cache ? ch_read_cache_slot(cache, column, column->lc.dict->n_rows, (size_t)key) : NULL;
+	if (slot && *slot) { ZVAL_STR_COPY(out, *slot); return SUCCESS; }
+	if (ch_read_string(out, inner, dictionary, (size_t)key, flags) == FAILURE) return FAILURE;
+	if (slot) *slot = zend_string_copy(Z_STR_P(out));
+	return SUCCESS;
 }
 
 static bool ch_read_map_scalar(chc_kind kind)
@@ -663,7 +714,7 @@ static zval *ch_read_map_add(HashTable *table, zval *key, zval *value)
 }
 
 static int ch_read_map(zval *out, const chc_type *type, const chc_column *column,
-	size_t row, zend_long flags, unsigned depth)
+	size_t row, zend_long flags, unsigned depth, ch_read_cache *cache)
 {
 	size_t begin, end;
 	if (ch_read_array_range(column, row, &begin, &end) == FAILURE) return FAILURE;
@@ -682,8 +733,8 @@ static int ch_read_map(zval *out, const chc_type *type, const chc_column *column
 		zval key, value;
 		if (ch_read_check_oom() == FAILURE) return FAILURE;
 		unsigned child_depth = (flags & SC_FETCH_MAP_AS_PAIRS) ? depth + 1 : depth;
-		if (ch_read_value_context(&key, key_type, keys, i, flags & SC_FETCH_VALUE_FLAGS, child_depth, true) == FAILURE) return FAILURE;
-		if (ch_read_value_context(&value, value_type, values, i, flags & SC_FETCH_VALUE_FLAGS, child_depth, true) == FAILURE) {
+		if (ch_read_value_context(&key, key_type, keys, i, flags & SC_FETCH_VALUE_FLAGS, child_depth, true, cache) == FAILURE) return FAILURE;
+		if (ch_read_value_context(&value, value_type, values, i, flags & SC_FETCH_VALUE_FLAGS, child_depth, true, cache) == FAILURE) {
 			zval_ptr_dtor(&key);
 			return FAILURE;
 		}
@@ -741,7 +792,7 @@ static int ch_read_geo(zval *out, const chc_column *column, size_t row, unsigned
 }
 
 static int ch_read_dispatch(zval *out, const chc_type *type, const chc_column *column,
-	size_t row, zend_long flags, unsigned depth, bool sliced)
+	size_t row, zend_long flags, unsigned depth, bool sliced, ch_read_cache *cache)
 {
 	while (type && chc_type_kind(type) == CHC_SIMPLE_AGGREGATE_FUNCTION) type = chc_type_child(type, 0);
 	if (!type || !column || row >= column->n_rows) return ch_read_error("Column read: row or type is outside the column data");
@@ -754,15 +805,15 @@ static int ch_read_dispatch(zval *out, const chc_type *type, const chc_column *c
 	case CHC_NULLABLE:
 		if (column->layout != CHC_COL_NULLABLE || !column->nullable.null_map) return ch_read_error("Nullable read: column type mismatch");
 		if (column->nullable.null_map[row]) { ZVAL_NULL(out); return SUCCESS; }
-		return ch_read_value_context(out, chc_type_child(type, 0), column->nullable.inner, row, flags, depth + 1, sliced);
+		return ch_read_value_context(out, chc_type_child(type, 0), column->nullable.inner, row, flags, depth + 1, sliced, cache);
 	case CHC_ARRAY:
-		return ch_read_array(out, type, column, row, flags, depth);
+		return ch_read_array(out, type, column, row, flags, depth, cache);
 	case CHC_TUPLE:
-		return ch_read_tuple(out, type, column, row, flags, depth, sliced);
+		return ch_read_tuple(out, type, column, row, flags, depth, sliced, cache);
 	case CHC_LOW_CARDINALITY:
-		return ch_read_lc(out, type, column, row, flags, sliced);
+		return ch_read_lc(out, type, column, row, flags, sliced, cache);
 	case CHC_MAP:
-		return ch_read_map(out, type, column, row, flags, depth);
+		return ch_read_map(out, type, column, row, flags, depth, cache);
 	case CHC_POINT:
 		return ch_read_geo(out, column, row, 0);
 	case CHC_RING:
@@ -779,18 +830,18 @@ static int ch_read_dispatch(zval *out, const chc_type *type, const chc_column *c
 	case CHC_DATE: case CHC_DATE32: case CHC_DATETIME: case CHC_DATETIME64: case CHC_TIME: case CHC_TIME64:
 	case CHC_DECIMAL32: case CHC_DECIMAL64: case CHC_DECIMAL128:
 	case CHC_UUID: case CHC_IPV4: case CHC_IPV6: case CHC_ENUM8: case CHC_ENUM16:
-		return ch_read_scalar(out, type, column, row, flags);
+		return ch_read_scalar(out, type, column, row, flags, cache);
 	default:
 		return ch_read_type_error("convertToZval: unsupported type code: ", type);
 	}
 }
 
 static int ch_read_value_context(zval *out, const chc_type *type, const chc_column *column,
-	size_t row, zend_long flags, unsigned depth, bool sliced)
+	size_t row, zend_long flags, unsigned depth, bool sliced, ch_read_cache *cache)
 {
 	ZVAL_UNDEF(out);
 	if (EG(exception)) return FAILURE;
-	int result = ch_read_dispatch(out, type, column, row, flags, depth, sliced);
+	int result = ch_read_dispatch(out, type, column, row, flags, depth, sliced, cache);
 	if (result == FAILURE && !Z_ISUNDEF_P(out)) {
 		zval_ptr_dtor(out);
 		ZVAL_UNDEF(out);
@@ -799,7 +850,7 @@ static int ch_read_value_context(zval *out, const chc_type *type, const chc_colu
 }
 
 int ch_read_value(zval *out, const chc_type *type, const chc_column *column,
-	size_t row, zend_long flags, unsigned depth)
+	size_t row, zend_long flags, unsigned depth, ch_read_cache *cache)
 {
-	return ch_read_value_context(out, type, column, row, flags, depth, false);
+	return ch_read_value_context(out, type, column, row, flags, depth, false, cache);
 }
