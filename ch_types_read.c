@@ -99,6 +99,22 @@ static int64_t ch_read_i64(const unsigned char *bytes, size_t width)
 	return -1 - (int64_t)((~value) & mask);
 }
 
+static zend_always_inline double ch_read_float32(const unsigned char *bytes)
+{
+	uint32_t bits = (uint32_t)ch_read_le(bytes, 4);
+	float value;
+	memcpy(&value, &bits, sizeof(value));
+	return (double)value;
+}
+
+static zend_always_inline double ch_read_float64(const unsigned char *bytes)
+{
+	uint64_t bits = ch_read_le(bytes, 8);
+	double value;
+	memcpy(&value, &bits, sizeof(value));
+	return value;
+}
+
 static int ch_read_fixed(const chc_column *column, size_t row, size_t width,
 	const unsigned char **bytes)
 {
@@ -470,20 +486,12 @@ static int ch_read_scalar(zval *out, const chc_type *type, const chc_column *col
 	case CHC_UINT8: case CHC_UINT16: case CHC_UINT32: case CHC_UINT64:
 		ch_read_unsigned(out, ch_read_le(bytes, width));
 		break;
-	case CHC_FLOAT32: {
-		uint32_t bits = (uint32_t)ch_read_le(bytes, 4);
-		float value;
-		memcpy(&value, &bits, sizeof(value));
-		ZVAL_DOUBLE(out, (double)value);
+	case CHC_FLOAT32:
+		ZVAL_DOUBLE(out, ch_read_float32(bytes));
 		break;
-	}
-	case CHC_FLOAT64: {
-		uint64_t bits = ch_read_le(bytes, 8);
-		double value;
-		memcpy(&value, &bits, sizeof(value));
-		ZVAL_DOUBLE(out, value);
+	case CHC_FLOAT64:
+		ZVAL_DOUBLE(out, ch_read_float64(bytes));
 		break;
-	}
 	case CHC_BOOL:
 		ZVAL_BOOL(out, bytes[0] != 0);
 		break;
@@ -624,6 +632,30 @@ static int ch_read_array(zval *out, const chc_type *type, const chc_column *colu
 				? (zend_long)word - 65536 : (zend_long)word);
 		}
 		return SUCCESS;
+	}
+	/* Floating point arrays have the same fixed layout. Share the scalar
+	 * bit conversion (including signed zero and NaN) and validate the
+	 * entire range before bypassing per-element type dispatch. */
+	if (begin < end && depth + 1 < CH_READ_MAX_DEPTH &&
+		(kind == CHC_FLOAT32 || kind == CHC_FLOAT64) &&
+		values->layout == CHC_COL_FIXED && values->fixed.data) {
+		size_t width = kind == CHC_FLOAT32 ? 4 : 8;
+		if (chc_type_elem_size(child) == width && values->fixed.elem_size == width &&
+			end <= SIZE_MAX / width) {
+			const unsigned char *bytes = (const unsigned char *)values->fixed.data + begin * width;
+			if (kind == CHC_FLOAT32) {
+				for (size_t i = begin; i < end; ++i, bytes += 4) {
+					if (ch_read_check_oom() == FAILURE || EG(exception)) return FAILURE;
+					add_next_index_double(out, ch_read_float32(bytes));
+				}
+			} else {
+				for (size_t i = begin; i < end; ++i, bytes += 8) {
+					if (ch_read_check_oom() == FAILURE || EG(exception)) return FAILURE;
+					add_next_index_double(out, ch_read_float64(bytes));
+				}
+			}
+			return SUCCESS;
+		}
 	}
 	for (size_t i = begin; i < end; ++i) {
 		zval value;
