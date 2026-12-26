@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `select()` and `selectStreamCallback()` store a `LowCardinality` or `Enum` string once per block, for up to 2,048
   strings per column used twice or more on average. `select()` of 100,000 rows with three `LowCardinality(String)`
   columns and an `Enum8`: 22.6 -> 20.2 ms, 51.4 -> 37.9 MB (median of 210, PHP 8.3.6, Linux x86-64 Xeon @ 2.80GHz).
+- Inserts convert `Array` columns of numbers, strings, dates, UUIDs, IPs and `Bool` without a temporary copy, unless a
+  row holds a PHP reference. `insert()` of 2,000 rows with 768 floats each into `Array(Float32)`: 42.3 -> 22.3 ms, 38 -> 6 MB
+  of extra memory (median of 7 runs, PHP 8.3.6, ClickHouse 26.6.2.81, compression off, Linux x86-64 Xeon @ 2.30GHz).
 
 ## [0.15.3] - 2026-12-24
 
