@@ -562,6 +562,22 @@ static int ch_read_array(zval *out, const chc_type *type, const chc_column *colu
 		}
 		return SUCCESS;
 	}
+	/* Two-byte signed and unsigned values always fit in a PHP int,
+	 * including on 32-bit builds. Decode explicit little-endian bytes
+	 * rather than relying on alignment or host byte order. */
+	if (begin < end && depth + 1 < CH_READ_MAX_DEPTH &&
+		(kind == CHC_UINT16 || kind == CHC_INT16) &&
+		chc_type_elem_size(child) == 2 && values->layout == CHC_COL_FIXED &&
+		values->fixed.elem_size == 2 && values->fixed.data && end <= SIZE_MAX / 2) {
+		const unsigned char *bytes = (const unsigned char *)values->fixed.data + begin * 2;
+		for (size_t i = begin; i < end; ++i, bytes += 2) {
+			if (ch_read_check_oom() == FAILURE || EG(exception)) return FAILURE;
+			unsigned word = (unsigned)bytes[0] | (unsigned)bytes[1] << 8;
+			add_next_index_long(out, kind == CHC_INT16 && word >= 32768
+				? (zend_long)word - 65536 : (zend_long)word);
+		}
+		return SUCCESS;
+	}
 	for (size_t i = begin; i < end; ++i) {
 		zval value;
 		if (ch_read_check_oom() == FAILURE) return FAILURE;

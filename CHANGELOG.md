@@ -18,6 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Nonempty `Array(UInt16)` and `Array(Int16)` reads with contiguous
+  two-byte elements and available nesting depth convert directly to PHP
+  integers, retaining per-element memory-limit checks and the ordinary
+  layout fallback. On 8,192 materialized telemetry rows with 32 unsigned
+  and 32 signed readings each, query and PHP row conversion took 18.19 ms
+  instead of 35.55 ms (11 alternating process pairs, AMD EPYC 9V74 Linux
+  x86-64, PHP 8.4.28 NTS, ClickHouse 26.6.2.81, compression off). Mixed
+  rows including a scalar ID and UInt8/UInt32 arrays took 33.30 ms instead
+  of 45.28 ms; the control without 16-bit arrays showed no clear
+  difference. Returned values and types are unchanged.
+
 - Nonempty `Array(UInt8)`, `Array(Int8)` and `Array(Bool)` reads with
   contiguous one-byte elements and available nesting depth convert directly
   after validating the range, retaining per-element memory-limit checks.
