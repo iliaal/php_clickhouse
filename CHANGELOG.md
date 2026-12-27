@@ -48,6 +48,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   row holds a PHP reference. `insert()` of 2,000 rows with 768 floats each into `Array(Float32)`: 42.3 -> 22.3 ms, 38 -> 6 MB
   of extra memory (median of 7 runs, PHP 8.3.6, ClickHouse 26.6.2.81, compression off, Linux x86-64 Xeon @ 2.30GHz).
 
+- Nonempty `Array(Float32)` and `Array(Float64)` reads with contiguous
+  fixed-width elements and available nesting depth convert directly to PHP
+  floats, using the same bit conversion as scalar reads and retaining the
+  per-element memory-limit check and recursive layout fallback. On 8,192
+  materialized telemetry rows with 32 single-precision and 32 double-precision
+  readings each, query and PHP row conversion took 19.80 instead of 27.70 ms
+  (11 alternating process pairs, AMD EPYC 9V74 Linux x86-64, PHP 8.4.28 NTS,
+  ClickHouse 26.6.2.81, compression off). Mixed rows including an ID and byte
+  and word arrays took 38.26 instead of 46.20 ms; the control without float
+  arrays showed no clear change. Returned values and types are unchanged.
+
 ## [0.15.3] - 2026-12-24
 
 ### Fixed
