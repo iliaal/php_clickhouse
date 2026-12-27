@@ -992,45 +992,9 @@ static int ch_build_strings(ch_owned_column *column, bool json, bool allow_null)
 static int ch_build_column_inner(ch_owned_column **out, const chc_type *type,
 	HashTable *values, unsigned depth, bool allow_null, const ch_value_groups *groups);
 
-/* Whether Array elements of this type can be converted from the rows that hold
- * them, and if so where each row ends. A reference or the live symbol table can
- * change while an element's __toString() runs, so those rows are copied first,
- * as are rows that are not arrays, which the copy loop rejects. */
-static bool ch_array_in_place(const chc_type *inner, unsigned depth, HashTable *rows, uint64_t *ends)
-{
-	zval *row, *entry;
-	uint64_t total = 0;
-	chc_kind kind = chc_type_kind(inner);
-	if (depth + 1 >= CH_CONVERT_DEPTH || (kind != CHC_STRING && !ch_fixed_kind(kind))) return false;
-	ZEND_HASH_FOREACH_VAL(rows, row) {
-		if (Z_TYPE_P(row) != IS_ARRAY || Z_ARRVAL_P(row) == &EG(symbol_table)) return false;
-		/* Rows can share one array, so the total can pass what size_t holds. */
-		total += zend_hash_num_elements(Z_ARRVAL_P(row));
-		if (total > HT_MAX_SIZE) return false;
-		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(row), entry) {
-			if (Z_ISREF_P(entry) || Z_TYPE_P(entry) == IS_INDIRECT) return false;
-		} ZEND_HASH_FOREACH_END();
-		*ends++ = total;
-	} ZEND_HASH_FOREACH_END();
-	return true;
-}
-
-static int ch_build_array_cells(ch_owned_column *column, const chc_type *type, HashTable *rows, bool allow_null)
-{
-	bool strings = chc_type_kind(type) == CHC_STRING;
-	size_t width = chc_type_elem_size(type), cell = 0;
-	zval *row, *entry;
-	column->type = type;
-	if (strings) ch_allocate_strings(column);
-	else ch_allocate_fixed(column, width);
-	ZEND_HASH_FOREACH_VAL(rows, row) {
-		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(row), entry) {
-			if (strings) { CH_WRITE_TRY(ch_string_cell(column, cell++, entry, allow_null)); }
-			else { CH_WRITE_TRY(ch_fixed_cell(entry, type, allow_null, (uint8_t *)column->data + cell++ * width)); }
-		} ZEND_HASH_FOREACH_END();
-	} ZEND_HASH_FOREACH_END();
-	return SUCCESS;
-}
+static bool ch_array_in_place(const chc_type *inner, unsigned depth);
+static bool ch_rows_in_place(HashTable *rows, uint64_t *ends, bool string_keys);
+static int ch_build_row_cells(ch_owned_column **out, const chc_type *type, HashTable *rows, size_t cells, bool allow_null, bool map);
 
 static int ch_build_array(ch_owned_column *column, const chc_type *type, unsigned depth, bool allow_null)
 {
@@ -1042,10 +1006,9 @@ static int ch_build_array(ch_owned_column *column, const chc_type *type, unsigne
 	if (chc_type_kind(inner) == CHC_ARRAY) return ch_write_error("Multidimensional Arrays are not supported for insert (Array(Array(...))); select of nested arrays works. Flatten the data or use a single-level Array column.");
 	column->offsets = safe_emalloc(column->column.n_rows, sizeof(*column->offsets), 1);
 	ch_allocate_children(column, 1);
-	if (ch_array_in_place(inner, depth, Z_ARRVAL(column->values), column->offsets)) {
+	if (ch_array_in_place(inner, depth) && ch_rows_in_place(Z_ARRVAL(column->values), column->offsets, false)) {
 		size_t rows = column->column.n_rows;
-		ch_new_column(&column->children[0], rows ? (size_t)column->offsets[rows - 1] : 0);
-		CH_WRITE_TRY(ch_build_array_cells(column->children[0], inner, Z_ARRVAL(column->values), allow_null));
+		CH_WRITE_TRY(ch_build_row_cells(&column->children[0], inner, Z_ARRVAL(column->values), rows ? (size_t)column->offsets[rows - 1] : 0, allow_null, false));
 		goto done;
 	}
 	array_init(&column->temporary);
@@ -1101,27 +1064,33 @@ static int ch_build_tuple(ch_owned_column *column, const chc_type *type, unsigne
 	return SUCCESS;
 }
 
-static int ch_build_low_cardinality(ch_owned_column *column, const chc_type *type, bool allow_null)
-{
-	const chc_type *inner = chc_type_child(type, 0), *leaf;
-	bool nullable;
-	chc_kind kind;
-	ch_owned_column *dictionary;
-	zval *value;
-	size_t row = 0, width;
-	uint32_t *keys;
+typedef struct {
+	const chc_type *leaf;
 	const char *label;
+	uint32_t *keys;
+	size_t row;
+	size_t width;
+	bool fixed;
+	bool nullable;
+} ch_low_cardinality;
+
+static int ch_low_cardinality_start(ch_low_cardinality *state, ch_owned_column *column, const chc_type *type)
+{
+	const chc_type *inner = chc_type_child(type, 0);
+	chc_kind kind;
 	if (!inner) return ch_write_error("LowCardinality: type metadata mismatch");
-	nullable = chc_type_kind(inner) == CHC_NULLABLE;
-	leaf = nullable ? chc_type_child(inner, 0) : inner;
-	kind = chc_type_kind(leaf);
+	state->nullable = chc_type_kind(inner) == CHC_NULLABLE;
+	state->leaf = state->nullable ? chc_type_child(inner, 0) : inner;
+	kind = chc_type_kind(state->leaf);
 	if (kind != CHC_STRING && kind != CHC_FIXED_STRING) return ch_write_error("LowCardinality only supported over String / FixedString (Nullable allowed)");
-	width = kind == CHC_FIXED_STRING ? chc_type_elem_size(leaf) : 0;
-	if (kind == CHC_FIXED_STRING && !width) return ch_write_error("Invalid FixedString width");
-	label = kind == CHC_STRING ? (nullable ? "LowCardinality Nullable String" : "LowCardinality String") : (nullable ? "LowCardinality Nullable FixedString" : "LowCardinality FixedString");
+	state->fixed = kind == CHC_FIXED_STRING;
+	state->width = state->fixed ? chc_type_elem_size(state->leaf) : 0;
+	if (state->fixed && !state->width) return ch_write_error("Invalid FixedString width");
+	state->label = !state->fixed ? (state->nullable ? "LowCardinality Nullable String" : "LowCardinality String") : (state->nullable ? "LowCardinality Nullable FixedString" : "LowCardinality FixedString");
+	state->row = 0;
 	ch_allocate_children(column, 1);
-	column->data = safe_emalloc(column->column.n_rows, sizeof(*keys), 1);
-	keys = column->data;
+	column->data = safe_emalloc(column->column.n_rows, sizeof(*state->keys), 1);
+	state->keys = column->data;
 	array_init(&column->temporary);
 	{
 		zval initial;
@@ -1130,67 +1099,228 @@ static int ch_build_low_cardinality(ch_owned_column *column, const chc_type *typ
 	}
 	zend_hash_init(&column->dictionary, 8, NULL, NULL, 0);
 	column->dictionary_initialized = true;
-	if (!nullable) {
+	if (!state->nullable) {
 		zval index;
-		zend_string *initial = zend_string_alloc(width, 0);
-		memset(ZSTR_VAL(initial), 0, width + 1);
+		zend_string *initial = zend_string_alloc(state->width, 0);
+		memset(ZSTR_VAL(initial), 0, state->width + 1);
 		ZVAL_LONG(&index, 0);
 		zend_hash_add_new(&column->dictionary, initial, &index);
 		zend_string_release(initial);
 	}
-	ZEND_HASH_FOREACH_VAL(Z_ARRVAL(column->values), value) {
-		zend_string *string, *key;
-		zval *known;
-		ZVAL_DEREF(value);
-		if (nullable && Z_TYPE_P(value) == IS_NULL) { keys[row++] = 0; continue; }
-		CH_WRITE_TRY(ch_strict_string(value, label, allow_null, &string));
-		if (kind == CHC_FIXED_STRING) {
-			if (ZSTR_LEN(string) > width) {
-				zend_string_release(string);
-				return ch_write_error("FixedString value exceeds the declared column width");
-			}
-			key = zend_string_alloc(width, 0);
-			memcpy(ZSTR_VAL(key), ZSTR_VAL(string), ZSTR_LEN(string));
-			memset(ZSTR_VAL(key) + ZSTR_LEN(string), 0, width - ZSTR_LEN(string) + 1);
-		} else key = zend_string_copy(string);
-		known = zend_hash_find(&column->dictionary, key);
-		if (known) keys[row++] = (uint32_t)Z_LVAL_P(known);
-		else {
-			uint32_t next = zend_hash_num_elements(Z_ARRVAL(column->temporary));
-			zval index, entry;
-			ZVAL_LONG(&index, (zend_long)next);
-			zend_hash_add_new(&column->dictionary, key, &index);
-			ZVAL_STR_COPY(&entry, string);
-			zend_hash_next_index_insert(Z_ARRVAL(column->temporary), &entry);
-			keys[row++] = next;
-		}
-		zend_string_release(key);
-		zend_string_release(string);
-	} ZEND_HASH_FOREACH_END();
+	return SUCCESS;
+}
+
+static int ch_low_cardinality_string(ch_low_cardinality *state, ch_owned_column *column, zend_string *string)
+{
+	zend_string *key;
+	zval *known;
+	if (state->fixed) {
+		if (ZSTR_LEN(string) > state->width) return ch_write_error("FixedString value exceeds the declared column width");
+		key = zend_string_alloc(state->width, 0);
+		memcpy(ZSTR_VAL(key), ZSTR_VAL(string), ZSTR_LEN(string));
+		memset(ZSTR_VAL(key) + ZSTR_LEN(string), 0, state->width - ZSTR_LEN(string) + 1);
+	} else key = zend_string_copy(string);
+	known = zend_hash_find(&column->dictionary, key);
+	if (known) state->keys[state->row++] = (uint32_t)Z_LVAL_P(known);
+	else {
+		uint32_t next = zend_hash_num_elements(Z_ARRVAL(column->temporary));
+		zval index, entry;
+		ZVAL_LONG(&index, (zend_long)next);
+		zend_hash_add_new(&column->dictionary, key, &index);
+		ZVAL_STR_COPY(&entry, string);
+		zend_hash_next_index_insert(Z_ARRVAL(column->temporary), &entry);
+		state->keys[state->row++] = next;
+	}
+	zend_string_release(key);
+	return SUCCESS;
+}
+
+static int ch_low_cardinality_cell(ch_low_cardinality *state, ch_owned_column *column, zval *value, bool allow_null)
+{
+	zend_string *string;
+	int result;
+	ZVAL_DEREF(value);
+	if (state->nullable && Z_TYPE_P(value) == IS_NULL) { state->keys[state->row++] = 0; return SUCCESS; }
+	CH_WRITE_TRY(ch_strict_string(value, state->label, allow_null, &string));
+	result = ch_low_cardinality_string(state, column, string);
+	zend_string_release(string);
+	return result;
+}
+
+static int ch_low_cardinality_finish(ch_low_cardinality *state, ch_owned_column *column)
+{
+	ch_owned_column *dictionary;
+	zval *value;
+	size_t row = 0;
 	dictionary = ch_new_column(&column->children[0], zend_hash_num_elements(Z_ARRVAL(column->temporary)));
 	ch_copy_values(&dictionary->values, Z_ARRVAL(column->temporary));
-	if (kind == CHC_STRING) {
+	if (!state->fixed) {
 		CH_WRITE_TRY(ch_build_strings(dictionary, false, false));
 	} else {
-		ch_allocate_fixed(dictionary, width);
-		row = 0;
+		ch_allocate_fixed(dictionary, state->width);
 		ZEND_HASH_FOREACH_VAL(Z_ARRVAL(dictionary->values), value) {
-			CH_WRITE_TRY(ch_fixed_cell(value, leaf, false, (uint8_t *)dictionary->data + row++ * width));
+			CH_WRITE_TRY(ch_fixed_cell(value, state->leaf, false, (uint8_t *)dictionary->data + row++ * state->width));
 		} ZEND_HASH_FOREACH_END();
 	}
 	ch_release_values(dictionary);
 	column->column.layout = CHC_COL_LOW_CARDINALITY;
 	column->column.lc.key_size = dictionary->column.n_rows <= 256 ? 1 : dictionary->column.n_rows <= 65536 ? 2 : 4;
 	if (column->column.lc.key_size == 1) {
-		for (row = 0; row < column->column.n_rows; ++row) ((uint8_t *)column->data)[row] = (uint8_t)keys[row];
+		for (row = 0; row < column->column.n_rows; ++row) ((uint8_t *)column->data)[row] = (uint8_t)state->keys[row];
 	} else if (column->column.lc.key_size == 2) {
-		for (row = 0; row < column->column.n_rows; ++row) ((uint16_t *)column->data)[row] = (uint16_t)keys[row];
+		for (row = 0; row < column->column.n_rows; ++row) ((uint16_t *)column->data)[row] = (uint16_t)state->keys[row];
 	}
 	column->column.lc.keys = column->data;
 	column->column.lc.dict = &dictionary->column;
 	column->column.lc.dict_n = dictionary->column.n_rows;
 	zend_hash_destroy(&column->dictionary);
 	column->dictionary_initialized = false;
+	return SUCCESS;
+}
+
+static int ch_build_low_cardinality(ch_owned_column *column, const chc_type *type, bool allow_null)
+{
+	ch_low_cardinality state;
+	zval *value;
+	CH_WRITE_TRY(ch_low_cardinality_start(&state, column, type));
+	ZEND_HASH_FOREACH_VAL(Z_ARRVAL(column->values), value) {
+		CH_WRITE_TRY(ch_low_cardinality_cell(&state, column, value, allow_null));
+	} ZEND_HASH_FOREACH_END();
+	return ch_low_cardinality_finish(&state, column);
+}
+
+/* A fixed-width key or value of an associative Map row; ordered pairs use ch_fixed_cell(). */
+static int ch_map_cell(zval *value, const chc_type *type, bool allow_null, bool key, uint8_t *out)
+{
+	chc_kind kind = chc_type_kind(type);
+	size_t width = chc_type_elem_size(type);
+	if (kind == CHC_UINT8 || kind == CHC_UINT16 || kind == CHC_UINT32 || kind == CHC_UINT64) {
+		uint64_t number, maximum = kind == CHC_UINT8 ? UINT8_MAX : kind == CHC_UINT16 ? UINT16_MAX : kind == CHC_UINT32 ? UINT32_MAX : UINT64_MAX;
+		const char *label = kind == CHC_UINT8 ? "UInt8" : kind == CHC_UINT16 ? "UInt16" : kind == CHC_UINT32 ? "UInt32" : "Map value UInt64";
+		CH_WRITE_TRY(ch_strict_u64(value, label, allow_null, &number));
+		if (number > maximum) return ch_write_error("Map %s out of range for %s", key ? "key" : "value", label);
+		ch_store_le(out, number, width);
+		return SUCCESS;
+	}
+	if (key && (kind == CHC_FLOAT32 || kind == CHC_FLOAT64)) {
+		if (kind == CHC_FLOAT32) {
+			float number = (float)Z_DVAL_P(value);
+			uint32_t bits;
+			memcpy(&bits, &number, 4); ch_store_le(out, bits, 4);
+		} else {
+			uint64_t bits;
+			double number = Z_DVAL_P(value);
+			memcpy(&bits, &number, 8); ch_store_le(out, bits, 8);
+		}
+		return SUCCESS;
+	}
+	if (kind == CHC_UUID) return ch_uuid_cell(value, allow_null, out, key ? "UUID key format error" : "UUID format error");
+	return ch_fixed_cell(value, type, allow_null, out);
+}
+
+/* Whether the cells of Array rows or associative Map rows can be converted from
+ * the rows that hold them, and if so where each row ends. A reference or the
+ * live symbol table can change while an element's __toString() runs, so those
+ * rows are copied first. So are rows that are not arrays and Map rows with an
+ * integer key, which the copy loops reject or read as ordered pairs. */
+static bool ch_rows_in_place(HashTable *rows, uint64_t *ends, bool string_keys)
+{
+	zval *row, *entry;
+	zend_string *name;
+	uint64_t total = 0;
+	ZEND_HASH_FOREACH_VAL(rows, row) {
+		if (Z_TYPE_P(row) != IS_ARRAY || Z_ARRVAL_P(row) == &EG(symbol_table)) return false;
+		/* Rows can share one array, so the total can pass what size_t holds. */
+		total += zend_hash_num_elements(Z_ARRVAL_P(row));
+		if (total > HT_MAX_SIZE) return false;
+		ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(row), name, entry) {
+			if (Z_ISREF_P(entry) || Z_TYPE_P(entry) == IS_INDIRECT || (string_keys && !name)) return false;
+		} ZEND_HASH_FOREACH_END();
+		*ends++ = total;
+	} ZEND_HASH_FOREACH_END();
+	return true;
+}
+
+static bool ch_array_in_place(const chc_type *inner, unsigned depth)
+{
+	chc_kind kind = chc_type_kind(inner);
+	if (kind == CHC_NULLABLE) {
+		kind = chc_type_kind(chc_type_child(inner, 0));
+		++depth;
+	}
+	return depth + 1 < CH_CONVERT_DEPTH && (kind == CHC_STRING || kind == CHC_LOW_CARDINALITY || ch_fixed_kind(kind));
+}
+
+#define CH_ROW_CELLS_FOREACH(rows, entry) do { \
+	zval *_row; \
+	ZEND_HASH_FOREACH_VAL(rows, _row) { \
+		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(_row), entry)
+#define CH_ROW_CELLS_FOREACH_END() \
+		ZEND_HASH_FOREACH_END(); \
+	} ZEND_HASH_FOREACH_END(); \
+} while (0)
+
+static int ch_build_row_cells(ch_owned_column **out, const chc_type *type, HashTable *rows, size_t cells, bool allow_null, bool map)
+{
+	ch_owned_column *column = ch_new_column(out, cells);
+	chc_kind kind = chc_type_kind(type);
+	size_t width = chc_type_elem_size(type), cell = 0;
+	zval *entry;
+	column->type = type;
+	if (kind == CHC_NULLABLE) {
+		ch_allocate_children(column, 1);
+		column->nulls = safe_emalloc(cells, 1, 1);
+		CH_ROW_CELLS_FOREACH(rows, entry) {
+			column->nulls[cell++] = Z_TYPE_P(entry) == IS_NULL;
+		} CH_ROW_CELLS_FOREACH_END();
+		CH_WRITE_TRY(ch_build_row_cells(&column->children[0], chc_type_child(type, 0), rows, cells, true, map));
+		column->column.layout = CHC_COL_NULLABLE;
+		column->column.nullable.null_map = column->nulls;
+		column->column.nullable.inner = &column->children[0]->column;
+	} else if (kind == CHC_LOW_CARDINALITY) {
+		ch_low_cardinality state;
+		CH_WRITE_TRY(ch_low_cardinality_start(&state, column, type));
+		CH_ROW_CELLS_FOREACH(rows, entry) {
+			CH_WRITE_TRY(ch_low_cardinality_cell(&state, column, entry, allow_null));
+		} CH_ROW_CELLS_FOREACH_END();
+		CH_WRITE_TRY(ch_low_cardinality_finish(&state, column));
+		ch_release_values(column);
+	} else if (kind == CHC_STRING) {
+		ch_allocate_strings(column);
+		CH_ROW_CELLS_FOREACH(rows, entry) {
+			CH_WRITE_TRY(ch_string_cell(column, cell++, entry, allow_null));
+		} CH_ROW_CELLS_FOREACH_END();
+	} else {
+		ch_allocate_fixed(column, width);
+		CH_ROW_CELLS_FOREACH(rows, entry) {
+			uint8_t *target = (uint8_t *)column->data + cell++ * width;
+			if (map) { CH_WRITE_TRY(ch_map_cell(entry, type, allow_null, false, target)); }
+			else { CH_WRITE_TRY(ch_fixed_cell(entry, type, allow_null, target)); }
+		} CH_ROW_CELLS_FOREACH_END();
+	}
+	return SUCCESS;
+}
+
+static int ch_build_row_names(ch_owned_column **out, const chc_type *type, HashTable *rows, size_t cells)
+{
+	ch_owned_column *column = ch_new_column(out, cells);
+	bool strings = chc_type_kind(type) == CHC_STRING;
+	ch_low_cardinality state;
+	zend_string *name;
+	size_t cell = 0;
+	zval *row;
+	column->type = type;
+	if (strings) ch_allocate_strings(column);
+	else CH_WRITE_TRY(ch_low_cardinality_start(&state, column, type));
+	ZEND_HASH_FOREACH_VAL(rows, row) {
+		ZEND_HASH_FOREACH_STR_KEY(Z_ARRVAL_P(row), name) {
+			if (strings) CH_WRITE_TRY(ch_string_append(column, cell++, ZSTR_VAL(name), ZSTR_LEN(name)));
+			else CH_WRITE_TRY(ch_low_cardinality_string(&state, column, name));
+		} ZEND_HASH_FOREACH_END();
+	} ZEND_HASH_FOREACH_END();
+	if (strings) return SUCCESS;
+	CH_WRITE_TRY(ch_low_cardinality_finish(&state, column));
+	ch_release_values(column);
 	return SUCCESS;
 }
 
@@ -1290,25 +1420,7 @@ static int ch_build_map_leaf(ch_owned_column **out, const chc_type *type, HashTa
 		++row;
 		if (map && map->map_shapes[map_row]) {
 			CH_WRITE_TRY(ch_fixed_cell(value, type, allow_null, target));
-		} else if (kind == CHC_UINT8 || kind == CHC_UINT16 || kind == CHC_UINT32 || kind == CHC_UINT64) {
-			uint64_t number, maximum = kind == CHC_UINT8 ? UINT8_MAX : kind == CHC_UINT16 ? UINT16_MAX : kind == CHC_UINT32 ? UINT32_MAX : UINT64_MAX;
-			const char *label = kind == CHC_UINT8 ? "UInt8" : kind == CHC_UINT16 ? "UInt16" : kind == CHC_UINT32 ? "UInt32" : "Map value UInt64";
-			CH_WRITE_TRY(ch_strict_u64(value, label, allow_null, &number));
-			if (number > maximum) return ch_write_error("Map %s out of range for %s", key ? "key" : "value", label);
-			ch_store_le(target, number, width);
-		} else if (key && (kind == CHC_FLOAT32 || kind == CHC_FLOAT64)) {
-			if (kind == CHC_FLOAT32) {
-				float number = (float)Z_DVAL_P(value);
-				uint32_t bits;
-				memcpy(&bits, &number, 4); ch_store_le(target, bits, 4);
-			} else {
-				uint64_t bits;
-				double number = Z_DVAL_P(value);
-				memcpy(&bits, &number, 8); ch_store_le(target, bits, 8);
-			}
-		} else if (kind == CHC_UUID) {
-			CH_WRITE_TRY(ch_uuid_cell(value, allow_null, target, key ? "UUID key format error" : "UUID format error"));
-		} else { CH_WRITE_TRY(ch_fixed_cell(value, type, allow_null, target)); }
+		} else { CH_WRITE_TRY(ch_map_cell(value, type, allow_null, key, target)); }
 	} ZEND_HASH_FOREACH_END();
 	ch_release_values(column);
 	return SUCCESS;
@@ -1336,6 +1448,12 @@ static int ch_map_associative_check(const chc_type *type)
 		return ch_write_error("Unsupported Map value type: %.*s", (int)length, name);
 	}
 	return SUCCESS;
+}
+
+static bool ch_map_text_key(const chc_type *type)
+{
+	chc_kind kind = chc_type_kind(type);
+	return kind == CHC_STRING || kind == CHC_LOW_CARDINALITY;
 }
 
 static int ch_build_map(ch_owned_column *column, const chc_type *type, unsigned depth, bool allow_null, const ch_value_groups *groups)
@@ -1372,6 +1490,15 @@ static int ch_build_map(ch_owned_column *column, const chc_type *type, unsigned 
 	}
 	row_index = 0;
 	column->offsets = safe_emalloc(column->column.n_rows, sizeof(*column->offsets), 1);
+	ch_allocate_children(column, 1);
+	if (any_assoc && ch_map_text_key(key_type) && ch_rows_in_place(Z_ARRVAL(column->values), column->offsets, true)) {
+		size_t rows = column->column.n_rows, cells = rows ? (size_t)column->offsets[rows - 1] : 0;
+		tuple = ch_new_column(&column->children[0], cells);
+		ch_allocate_children(tuple, 2);
+		CH_WRITE_TRY(ch_build_row_names(&tuple->children[0], key_type, Z_ARRVAL(column->values), cells));
+		CH_WRITE_TRY(ch_build_row_cells(&tuple->children[1], value_type, Z_ARRVAL(column->values), cells, allow_null, true));
+		goto done;
+	}
 	array_init_size(&column->temporary, 2);
 	{
 		zval table;
@@ -1402,7 +1529,6 @@ static int ch_build_map(ch_owned_column *column, const chc_type *type, unsigned 
 		} ZEND_HASH_FOREACH_END();
 		column->offsets[row_index++] = zend_hash_num_elements(Z_ARRVAL_P(keys));
 	} ZEND_HASH_FOREACH_END();
-	ch_allocate_children(column, 1);
 	tuple = ch_new_column(&column->children[0], zend_hash_num_elements(Z_ARRVAL_P(keys)));
 	ch_allocate_children(tuple, 2);
 	if (!any_assoc) {
@@ -1414,6 +1540,7 @@ static int ch_build_map(ch_owned_column *column, const chc_type *type, unsigned 
 		CH_WRITE_TRY(ch_build_map_leaf(&tuple->children[0], key_type, Z_ARRVAL_P(keys), depth, allow_null, true, any_pairs ? column : NULL));
 		CH_WRITE_TRY(ch_build_map_leaf(&tuple->children[1], value_type, Z_ARRVAL_P(values), depth, allow_null, false, any_pairs ? column : NULL));
 	}
+done:
 	tuple->column.layout = CHC_COL_TUPLE;
 	tuple->column.tuple.arity = 2;
 	tuple->column.tuple.children = tuple->child_views;

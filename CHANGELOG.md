@@ -47,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Inserts convert `Array` columns of numbers, strings, dates, UUIDs, IPs and `Bool` without a temporary copy, unless a
   row holds a PHP reference. `insert()` of 2,000 rows with 768 floats each into `Array(Float32)`: 42.3 -> 22.3 ms, 38 -> 6 MB
   of extra memory (median of 7 runs, PHP 8.3.6, ClickHouse 26.6.2.81, compression off, Linux x86-64 Xeon @ 2.30GHz).
+- Inserts likewise convert `Array(Nullable(T))` of those types, `Array(LowCardinality(T))` and string-keyed `Map` rows without
+  a copy. `insert()` of 20,000 rows of 10 cells: `Map(LowCardinality(String), String)` 22.4 -> 14.6 ms, 15.5 -> 7.5 MB extra;
+  `Array(Nullable(Float64))` 9.3 -> 6.9 ms, 6.9 -> 2.9 MB (median of 5 process pairs, same versions, settings and Xeon).
 
 - Nonempty `Array(Float32)` and `Array(Float64)` reads with contiguous
   fixed-width elements and available nesting depth convert directly to PHP
