@@ -995,6 +995,8 @@ static int ch_build_column_inner(ch_owned_column **out, const chc_type *type,
 static bool ch_array_in_place(const chc_type *inner, unsigned depth);
 static bool ch_rows_in_place(HashTable *rows, uint64_t *ends, bool string_keys);
 static int ch_build_row_cells(ch_owned_column **out, const chc_type *type, HashTable *rows, size_t cells, bool allow_null, bool map);
+static zval **ch_list_tuples(HashTable *rows, uint64_t *ends, size_t arity, size_t *count);
+static int ch_build_tuple_fields(ch_owned_column *column, const chc_type *type, unsigned depth, bool allow_null, const ch_value_groups *groups);
 
 static int ch_build_array(ch_owned_column *column, const chc_type *type, unsigned depth, bool allow_null)
 {
@@ -1011,6 +1013,20 @@ static int ch_build_array(ch_owned_column *column, const chc_type *type, unsigne
 		CH_WRITE_TRY(ch_build_row_cells(&column->children[0], inner, Z_ARRVAL(column->values), rows ? (size_t)column->offsets[rows - 1] : 0, allow_null, false));
 		goto done;
 	}
+	groups.ends = column->offsets;
+	groups.count = column->column.n_rows;
+	if (chc_type_kind(inner) == CHC_TUPLE) {
+		size_t arity = chc_type_n_children(inner), cells;
+		zval **tuples = ch_list_tuples(Z_ARRVAL(column->values), column->offsets, arity, &cells);
+		if (tuples) {
+			ch_owned_column *tuple = ch_new_column(&column->children[0], cells);
+			tuple->data = tuples;
+			tuple->type = inner;
+			ch_allocate_children(tuple, arity);
+			CH_WRITE_TRY(ch_build_tuple_fields(tuple, inner, depth + 1, allow_null, &groups));
+			goto done;
+		}
+	}
 	array_init(&column->temporary);
 	ZEND_HASH_FOREACH_VAL(Z_ARRVAL(column->values), value) {
 		zval *entry;
@@ -1021,8 +1037,6 @@ static int ch_build_array(ch_owned_column *column, const chc_type *type, unsigne
 		} ZEND_HASH_FOREACH_END();
 		column->offsets[row++] = zend_hash_num_elements(Z_ARRVAL(column->temporary));
 	} ZEND_HASH_FOREACH_END();
-	groups.ends = column->offsets;
-	groups.count = column->column.n_rows;
 	CH_WRITE_TRY(ch_build_column_inner(&column->children[0], inner, Z_ARRVAL(column->temporary), depth + 1, allow_null, &groups));
 done:
 	column->column.layout = CHC_COL_ARRAY;
@@ -1033,9 +1047,15 @@ done:
 
 static int ch_build_tuple(ch_owned_column *column, const chc_type *type, unsigned depth, bool allow_null, const ch_value_groups *groups)
 {
-	size_t arity = chc_type_n_children(type);
+	size_t arity = chc_type_n_children(type), cells;
 	zval *value;
+	zval **tuples;
 	ch_allocate_children(column, arity);
+	tuples = ch_list_tuples(Z_ARRVAL(column->values), NULL, arity, &cells);
+	if (tuples) {
+		column->data = tuples;
+		return ch_build_tuple_fields(column, type, depth, allow_null, groups);
+	}
 	array_init_size(&column->temporary, (uint32_t)arity);
 	for (size_t field = 0; field < arity; ++field) {
 		zval fields;
@@ -1301,6 +1321,124 @@ static int ch_build_row_cells(ch_owned_column **out, const chc_type *type, HashT
 	return SUCCESS;
 }
 
+/* A cell of a packed array, from its first cell. */
+static zend_always_inline zval *ch_tuple_cell(zval *first, size_t field)
+{
+#if PHP_VERSION_ID >= 80200
+	return first + field;
+#else
+	return &((Bucket *)first + field)->val;
+#endif
+}
+
+/* Lists the first cell of the tuples that rows hold: the rows themselves, or
+ * with ends the elements of each row, and then where each row ends. Fields can
+ * be converted from packed arrays under the same terms as ch_rows_in_place().
+ * Returns NULL for anything else, which the copy loops accept or reject. */
+static zval **ch_list_tuples(HashTable *rows, uint64_t *ends, size_t arity, size_t *count)
+{
+	zval **tuples, *row, *entry;
+	uint64_t total = 0;
+	size_t next = 0;
+	if (!ends) total = zend_hash_num_elements(rows);
+	else ZEND_HASH_FOREACH_VAL(rows, row) {
+		if (Z_TYPE_P(row) != IS_ARRAY || Z_ARRVAL_P(row) == &EG(symbol_table)) return NULL;
+		total += zend_hash_num_elements(Z_ARRVAL_P(row));
+		if (total > HT_MAX_SIZE) return NULL;
+		*ends++ = total;
+	} ZEND_HASH_FOREACH_END();
+	tuples = safe_emalloc((size_t)total, sizeof(*tuples), 1);
+#define CH_LIST_TUPLE(value) do { \
+	HashTable *_tuple = Z_TYPE_P(value) == IS_ARRAY ? Z_ARRVAL_P(value) : NULL; \
+	if (!_tuple || !(HT_FLAGS(_tuple) & HASH_FLAG_PACKED) || zend_hash_num_elements(_tuple) != arity) goto copy; \
+	for (size_t field = 0; field < arity; ++field) { \
+		zval *cell = zend_hash_index_find(_tuple, field); \
+		if (!cell || Z_ISREF_P(cell)) goto copy; \
+	} \
+	tuples[next++] = zend_hash_index_find(_tuple, 0); \
+} while (0)
+	ZEND_HASH_FOREACH_VAL(rows, row) {
+		if (!ends) { CH_LIST_TUPLE(row); continue; }
+		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(row), entry) {
+			CH_LIST_TUPLE(entry);
+		} ZEND_HASH_FOREACH_END();
+	} ZEND_HASH_FOREACH_END();
+#undef CH_LIST_TUPLE
+	*count = next;
+	return tuples;
+copy:
+	efree(tuples);
+	return NULL;
+}
+
+/* Each field is a pass over all tuples, which rarely fit the CPU cache. */
+static zend_always_inline zval *ch_next_tuple_cell(zval *const *tuples, size_t cell, size_t cells, size_t field)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	if (cell + 16 < cells) __builtin_prefetch(ch_tuple_cell(tuples[cell + 16], field));
+#endif
+	return ch_tuple_cell(tuples[cell], field);
+}
+
+static int ch_build_tuple_cells(ch_owned_column **out, const chc_type *type, zval *const *tuples, size_t cells, size_t field, bool allow_null)
+{
+	ch_owned_column *column = ch_new_column(out, cells);
+	chc_kind kind = chc_type_kind(type);
+	size_t width = chc_type_elem_size(type), cell;
+	column->type = type;
+#define CH_TUPLE_CELL ch_next_tuple_cell(tuples, cell, cells, field)
+	if (kind == CHC_NULLABLE) {
+		ch_allocate_children(column, 1);
+		column->nulls = safe_emalloc(cells, 1, 1);
+		for (cell = 0; cell < cells; ++cell) column->nulls[cell] = Z_TYPE_P(CH_TUPLE_CELL) == IS_NULL;
+		CH_WRITE_TRY(ch_build_tuple_cells(&column->children[0], chc_type_child(type, 0), tuples, cells, field, true));
+		column->column.layout = CHC_COL_NULLABLE;
+		column->column.nullable.null_map = column->nulls;
+		column->column.nullable.inner = &column->children[0]->column;
+	} else if (kind == CHC_LOW_CARDINALITY) {
+		ch_low_cardinality state;
+		CH_WRITE_TRY(ch_low_cardinality_start(&state, column, type));
+		for (cell = 0; cell < cells; ++cell) CH_WRITE_TRY(ch_low_cardinality_cell(&state, column, CH_TUPLE_CELL, allow_null));
+		CH_WRITE_TRY(ch_low_cardinality_finish(&state, column));
+		ch_release_values(column);
+	} else if (kind == CHC_STRING) {
+		ch_allocate_strings(column);
+		for (cell = 0; cell < cells; ++cell) CH_WRITE_TRY(ch_string_cell(column, cell, CH_TUPLE_CELL, allow_null));
+	} else {
+		ch_allocate_fixed(column, width);
+		for (cell = 0; cell < cells; ++cell) CH_WRITE_TRY(ch_fixed_cell(CH_TUPLE_CELL, type, allow_null, (uint8_t *)column->data + cell * width));
+	}
+#undef CH_TUPLE_CELL
+	return SUCCESS;
+}
+
+/* Builds each field of a Tuple, or of a Map's ordered pairs, from the arrays
+ * listed in column->data. Copies the fields ch_array_in_place() rejects. */
+static int ch_build_tuple_fields(ch_owned_column *column, const chc_type *type, unsigned depth, bool allow_null, const ch_value_groups *groups)
+{
+	zval **tuples = column->data;
+	size_t cells = column->column.n_rows;
+	for (size_t field = 0; field < column->child_count; ++field) {
+		const chc_type *child = chc_type_child(type, field);
+		if (ch_array_in_place(child, depth)) {
+			CH_WRITE_TRY(ch_build_tuple_cells(&column->children[field], child, tuples, cells, field, allow_null));
+		} else {
+			array_init_size(&column->temporary, (uint32_t)cells);
+			for (size_t cell = 0; cell < cells; ++cell) ch_append_copy(&column->temporary, ch_next_tuple_cell(tuples, cell, cells, field));
+			CH_WRITE_TRY(ch_build_column_inner(&column->children[field], child, Z_ARRVAL(column->temporary), depth + 1, allow_null, groups));
+			zval_ptr_dtor(&column->temporary);
+			ZVAL_UNDEF(&column->temporary);
+		}
+		column->child_views[field] = &column->children[field]->column;
+	}
+	efree(column->data);
+	column->data = NULL;
+	column->column.layout = CHC_COL_TUPLE;
+	column->column.tuple.arity = column->child_count;
+	column->column.tuple.children = column->child_views;
+	return SUCCESS;
+}
+
 static int ch_build_row_names(ch_owned_column **out, const chc_type *type, HashTable *rows, size_t cells)
 {
 	ch_owned_column *column = ch_new_column(out, cells);
@@ -1498,6 +1636,19 @@ static int ch_build_map(ch_owned_column *column, const chc_type *type, unsigned 
 		CH_WRITE_TRY(ch_build_row_names(&tuple->children[0], key_type, Z_ARRVAL(column->values), cells));
 		CH_WRITE_TRY(ch_build_row_cells(&tuple->children[1], value_type, Z_ARRVAL(column->values), cells, allow_null, true));
 		goto done;
+	}
+	if (!any_assoc) {
+		size_t cells;
+		zval **pairs = ch_list_tuples(Z_ARRVAL(column->values), column->offsets, 2, &cells);
+		if (pairs) {
+			child_groups.ends = column->offsets;
+			child_groups.count = column->column.n_rows;
+			tuple = ch_new_column(&column->children[0], cells);
+			tuple->data = pairs;
+			ch_allocate_children(tuple, 2);
+			CH_WRITE_TRY(ch_build_tuple_fields(tuple, type, depth, allow_null, &child_groups));
+			goto done;
+		}
 	}
 	array_init_size(&column->temporary, 2);
 	{
