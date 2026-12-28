@@ -108,13 +108,16 @@ static void ch_row_reader_clear(ch_row_reader *reader)
 static int ch_row_reader_init(ch_row_reader *reader, const chc_block *block, zend_long flags)
 {
 	size_t columns = chc_block_n_columns(block), rows = chc_block_n_rows(block);
-	reader->block = block;
-	if (!rows || !columns) return SUCCESS;
-	reader->plans = safe_emalloc(columns, sizeof(*reader->plans), 0);
-	for (size_t col = 0; col < columns; ++col) {
-		ch_read_plan_init(&reader->plans[col], chc_block_column_type(block, col), chc_block_column(block, col), rows, flags);
+	if (rows && columns) {
+		reader->plans = safe_emalloc(columns, sizeof(*reader->plans), 0);
+		for (size_t col = 0; col < columns; ++col) {
+			ch_read_plan_init(&reader->plans[col], chc_block_column_type(block, col), chc_block_column(block, col), rows, flags);
+		}
+		if (rows > 1 && !(flags & (SC_FETCH_KEY_PAIR | SC_FETCH_COLUMN)) && !(reader->keys = ch_row_keys(block))) return FAILURE;
 	}
-	if (rows > 1 && !(flags & (SC_FETCH_KEY_PAIR | SC_FETCH_COLUMN)) && !(reader->keys = ch_row_keys(block))) return FAILURE;
+	/* Last: a memory_limit fatal error above leaves an iterator that a
+	 * shutdown function can still read, so it has to start over. */
+	reader->block = block;
 	return SUCCESS;
 }
 
@@ -854,7 +857,7 @@ CH_PLAIN_METHOD(ClickHouseRowIterator, current)
 	block = iter->blocks[iter->block_idx];
 	if (iter->reader.block != block) {
 		ch_row_reader_clear(&iter->reader);
-		ch_row_reader_init(&iter->reader, block, iter->fetch_mode & SC_FETCH_VALUE_FLAGS);
+		if (ch_row_reader_init(&iter->reader, block, iter->fetch_mode & SC_FETCH_VALUE_FLAGS) == FAILURE) return;
 	}
 	ch_result_row(return_value, &iter->reader, iter->row_idx, iter->fetch_mode, NULL, NULL);
 }
