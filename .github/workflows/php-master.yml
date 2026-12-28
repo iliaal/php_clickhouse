@@ -111,7 +111,7 @@ jobs:
           php run-tests.php -j1 --show-diff -g FAIL,BORK,LEAK,XLEAK,SKIP tests/ \
             | tee "$RUNNER_TEMP/phpt.out"
           # 232 needs #[\SensitiveParameter], which PHP 8.2 introduced.
-          version_skips=$(php -r 'echo PHP_VERSION_ID < 80200 ? "tests/232_construct_sensitive_parameter.phpt" : "";')
+          version_skips=$(php -r 'echo PHP_VERSION_ID < 80200 ? "tests/232_construct_sensitive_parameter.phpt" : "", PHP_VERSION_ID < 80400 ? " tests/355_exception_getter_hooks.phpt" : "";')
           # setup-php's 7.4-8.1 builds end the process on a memory_limit
           # error without running shutdown functions, which these tests need.
           oom_skips=""
