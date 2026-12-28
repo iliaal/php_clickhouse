@@ -1,0 +1,410 @@
+name: Build Linux & macOS release binaries
+
+# Reusable build-and-gate workflow called by release-linux.yml once for Linux
+# glibc 2.35 (x86_64 + arm64) at PHP 8.4 + 8.5 + 8.6 and once for macOS 12+
+# arm64 at PHP 8.4 + 8.5 (NTS binaries; supported Unix ZTS installs build from
+# source). Each platform's upload job in release-linux.yml runs as soon as that
+# platform's call passes. PIE's `pie install iliaal/php_clickhouse` then
+# resolves the prebuilt asset matching the host arch/os/libc/PHP-version
+# instead of compiling the extension and its bundled C dependencies from source.
+#
+# Coverage matrix: 3 lanes x 2 PHP + 2 Linux lanes x PHP 8.6 = 8 prebuilt
+# assets per release.
+#
+# The official php:8.6 Docker images are ZTS-only by design
+# (docker-library/php#1686), so the Linux 8.6 gate loads the module on NTS
+# PHP built from the checksum-pinned php.net tarball inside the
+# digest-pinned debian:bookworm-slim image (scripts/build-nts-php-image.sh).
+#
+# macOS PHP 8.6 is absent: the macOS gate compares against setup-php's PHP,
+# and the Homebrew php@8.6 formula it installs builds php-src ed13285, 23
+# commits behind the php-8.6.0 tag. macOS 8.6 users source-build via PIE's
+# composer-default fallback.
+#
+# Each lane compiles against the oldest patch release of its minor, built
+# from the checksum-pinned php.net tarball. Patch releases add ZEND_API
+# functions and call them from inline header code (8.4.27 and 8.5.12 route
+# smart_str_alloc() through smart_str_ferealloc()), so a module built
+# against newer headers imports symbols an older patch does not export and
+# dies with "undefined symbol" on first use. 8.4.1 is the oldest 8.4: 8.4.0
+# was never released. Source builds are unaffected; they compile against
+# the PHP they load into. The Linux gate checks every import against the
+# oldest patch image and runs selectToStream() (the module's smart_str
+# path) against a ClickHouse server on the oldest and a pinned newest patch
+# image; macOS loads the module on the oldest-patch build PHP and on
+# setup-php's current patch and rejects imports only the newer one exports.
+# Move newest-image to each new patch release. 8.6 gates on its 8.6.0 build
+# alone (oldest = newest) until an 8.6.x NTS gate image is added.
+#
+# macOS Intel (macos-13) is intentionally absent: GitHub's Intel runner
+# pool is too contended to ship reliably, and macOS 26 drops Intel
+# support anyway. Intel-Mac users get source-build via PIE's
+# composer-default fallback.
+#
+# Linux musl is deferred: shivammathur/setup-php in Alpine containers
+# needs more setup; users on musl get source-build via PIE's
+# composer-default fallback meanwhile.
+#
+# This workflow + the existing release-windows.yml together produce
+# 8 Linux/macOS + 16 Windows = 24 prebuilt assets per release.
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+      release_tag:
+        type: string
+        required: false
+        default: ''
+
+permissions: {}
+
+jobs:
+  # Emits the platform-specific matrix without duplicating the PHP/image pins
+  # or letting the Linux-only PHP 8.6 pin synthesize a broken macOS cell.
+  prepare:
+    name: Prepare ${{ inputs.target }} matrix
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Build target matrix
+        id: matrix
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import sys
+
+          # The generic Linux archive carries no distribution baseline in its
+          # filename, so both architectures build on Ubuntu 22.04 / glibc 2.35.
+          # macOS builds on the current arm64 image with an explicit deployment
+          # target; the post-build gate verifies the actual binary metadata.
+          platforms = {
+              "linux": [
+                  {"os": "ubuntu-22.04", "compat_mode": "--linux-glibc", "compat_maximum": "2.35", "macos_target": ""},
+                  {"os": "ubuntu-22.04-arm", "compat_mode": "--linux-glibc", "compat_maximum": "2.35", "macos_target": ""},
+              ],
+              "macos": [
+                  {"os": "macos-15", "compat_mode": "--macos-min", "compat_maximum": "12.0", "macos_target": "12.0"},
+              ],
+          }
+          # php-src: the oldest patch release of the minor, which the binaries
+          # are built against. Hashes are the php.net-published tar.xz
+          # SHA-256s. oldest-image/newest-image: official images the Linux gate
+          # loads each binary on, pinned by multi-arch index digest; the ECR
+          # copy of the Docker official image serves the same digests as
+          # Docker Hub. The gate pulls the same digest from ghcr.io/iliaal/php
+          # first and falls back to ECR, mirror.gcr.io, and Docker Hub.
+          # No NTS official image exists for 8.6, so both gate images are
+          # local/php:8.6.0-cli, built from the php-src tarball on nts-base.
+          php_pins = [
+              {
+                  "php": "8.4",
+                  "php-src": "8.4.1",
+                  "php-src-sha256": "94c8a4fd419d45748951fa6d73bd55f6bdf0adaefb8814880a67baa66027311f",
+                  "oldest-image": "public.ecr.aws/docker/library/php:8.4.1-cli@sha256:246d2ca7e9cf21c4e7c354ce87e87bf1ad6d41b2061c77668845e04a8f8889d4",
+                  "newest-image": "public.ecr.aws/docker/library/php:8.4.27-cli@sha256:debadc2e36b857657846e2e952cbaf52702e55482dd3c2c43806f68d8c534a70",
+                  "nts-base": "",
+              },
+              {
+                  "php": "8.5",
+                  "php-src": "8.5.0",
+                  "php-src-sha256": "39cb6e4acd679b574d3d3276f148213e935fc25f90403eb84fb1b836a806ef1e",
+                  "oldest-image": "public.ecr.aws/docker/library/php:8.5.0-cli@sha256:fb551f94cba4698612c90158aa7d4fe8e1a5355f9c444d0f90929d366fc75b36",
+                  "newest-image": "public.ecr.aws/docker/library/php:8.5.12-cli@sha256:635a4b998025ab269194639a5549c6fdcd9b4f88ec8cd761b092de8653d40663",
+                  "nts-base": "",
+              },
+              {
+                  "php": "8.6",
+                  "php-src": "8.6.0",
+                  "php-src-sha256": "5f84beaa3d763aee1e4feed99bf54ec692c383b322e25626807b589238c3a087",
+                  "oldest-image": "local/php:8.6.0-cli",
+                  "newest-image": "local/php:8.6.0-cli",
+                  "nts-base": "public.ecr.aws/docker/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc",
+              },
+          ]
+
+          target = os.environ["TARGET"]
+          if target not in platforms:
+              sys.exit(f"unsupported target: {target}")
+          include = [
+              {"platform": plat, **pin}
+              for plat in platforms[target]
+              for pin in php_pins
+              if not (target == "macos" and pin["php"] == "8.6")
+          ]
+          print("matrix=" + json.dumps({"include": include}, separators=(",", ":")))
+          PY
+
+  build:
+    name: ${{ matrix.platform.os }} php ${{ matrix.php }}
+    needs: prepare
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.platform.macos_target }}
+    steps:
+      # release -> the tag; dispatch-with-tag -> that tag; blank -> triggering branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_tag }}
+          persist-credentials: false
+
+      # Checked out from the workflow's own commit so the gates below are the
+      # current ones even when the released tag predates them.
+      - name: Checkout verification tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          sparse-checkout: |
+            scripts/check-release-binary.sh
+            scripts/build-nts-php-image.sh
+            scripts/prebuilt-abi-smoke.sh
+            scripts/prebuilt-abi-smoke.php
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # macOS only: the current-patch PHP the macOS gate loads the module on.
+      # The Linux gate uses the pinned images instead.
+      # setup-php main until a release marks PHP 8.6 stable; return to a tagged release then.
+      - name: Setup PHP
+        if: runner.os == 'macOS'
+        uses: shivammathur/setup-php@2001cd3148dcbaf467b7fa06cd7155ebb6d4cacf # main # zizmor: ignore[stale-action-refs,ref-version-mismatch]
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+
+      # Kept off PATH: phpize and php-config are called by absolute path.
+      - name: Build PHP ${{ matrix.php-src }} headers and binary
+        env:
+          PHP_SRC: ${{ matrix.php-src }}
+          PHP_SRC_SHA256: ${{ matrix.php-src-sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tarball="$RUNNER_TEMP/php-$PHP_SRC.tar.xz"
+          curl -fsSL --retry 3 -o "$tarball" "https://www.php.net/distributions/php-$PHP_SRC.tar.xz"
+          echo "$PHP_SRC_SHA256  $tarball" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/php-src"
+          tar -xJf "$tarball" -C "$RUNNER_TEMP/php-src" --strip-components=1
+          cd "$RUNNER_TEMP/php-src"
+          # The extension needs only always-enabled extensions (json, standard).
+          ./configure --prefix="$RUNNER_TEMP/php" --disable-all --enable-cli \
+            --disable-cgi --disable-phpdbg --without-pear >"$RUNNER_TEMP/php-configure.log"
+          make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" >"$RUNNER_TEMP/php-make.log" 2>&1 \
+            || { tail -50 "$RUNNER_TEMP/php-make.log"; exit 1; }
+          make install >/dev/null
+
+      - name: Verify build PHP
+        env:
+          PHP_SRC: ${{ matrix.php-src }}
+          PHP_MINOR: ${{ matrix.php }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_php="$RUNNER_TEMP/php/bin"
+          test "$("$build_php/php-config" --version)" = "$PHP_SRC"
+          test "$("$build_php/php" -n -r 'echo PHP_VERSION;')" = "$PHP_SRC"
+          test "$("$build_php/php" -n -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')" = "$PHP_MINOR"
+          test "$("$build_php/php" -n -r 'echo (int) PHP_ZTS, (int) PHP_DEBUG;')" = "00"
+          echo "build PHP $PHP_SRC at $build_php/php"
+
+      - name: Build extension
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/php/bin/phpize"
+          ./configure --enable-clickhouse --with-php-config="$RUNNER_TEMP/php/bin/php-config"
+          make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+
+      - name: Package binary
+        id: package
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          PHP_MINOR: ${{ matrix.php }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$RELEASE_TAG" ]]; then
+            version=$RELEASE_TAG
+          else
+            version=$(sed -n 's/^#define PHP_CLICKHOUSE_VERSION "\([^"]*\)"/\1/p' php_clickhouse.h)
+          fi
+          test -n "$version"
+          # php/pie-ext-binary-builder's naming for NTS non-debug builds:
+          # php_<ext>-<tag>_php<X.Y>-<arch>-<os>-<libc>.zip
+          case "$(uname -m)" in
+            x86_64) arch=x86_64 ;;
+            aarch64|arm64) arch=arm64 ;;
+            *) echo "::error::unsupported architecture $(uname -m)"; exit 1 ;;
+          esac
+          case "$(uname -s)" in
+            Linux) os=linux; libc=glibc ;;
+            Darwin) os=darwin; libc=bsdlibc ;;
+            *) echo "::error::unsupported OS $(uname -s)"; exit 1 ;;
+          esac
+          name="php_clickhouse-${version}_php${PHP_MINOR}-${arch}-${os}-${libc}.zip"
+          mkdir -p "$RUNNER_TEMP/dist"
+          zip -j "$RUNNER_TEMP/dist/$name" modules/clickhouse.so
+          mkdir "$RUNNER_TEMP/packaged"
+          unzip -q "$RUNNER_TEMP/dist/$name" -d "$RUNNER_TEMP/packaged"
+          test -f "$RUNNER_TEMP/packaged/clickhouse.so"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Binary compatibility gate
+        env:
+          COMPAT_MAXIMUM: ${{ matrix.platform.compat_maximum }}
+          COMPAT_MODE: ${{ matrix.platform.compat_mode }}
+        run: |
+          .release-tools/scripts/check-release-binary.sh \
+            "$COMPAT_MODE" \
+            "$COMPAT_MAXIMUM" \
+            "$RUNNER_TEMP/packaged/clickhouse.so"
+
+      # Same server image as tests.yml. The module's smart_str appends run
+      # only on selectToStream(), so the smoke needs a live server.
+      - name: Start ClickHouse (Linux)
+        if: runner.os == 'Linux'
+        env:
+          CLICKHOUSE_IMAGE: clickhouse/clickhouse-server@sha256:fdc22372465a336fa47e9deab61fad8277b9e2f2473234a1294b33b53f01d377
+        run: |
+          set -euo pipefail
+          docker run -d --name clickhouse --ulimit nofile=262144:262144 \
+            -e CLICKHOUSE_USER=test -e CLICKHOUSE_PASSWORD=test \
+            -p 127.0.0.1:9000:9000 "$CLICKHOUSE_IMAGE"
+          for i in $(seq 1 60); do
+            if docker exec clickhouse clickhouse-client --user test --password test -q 'SELECT 1' >/dev/null 2>&1; then
+              echo "ClickHouse ready after $i attempts"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs clickhouse 2>&1 | tail -50
+          echo "::error::ClickHouse did not accept queries on the native port"
+          exit 1
+
+      - name: Build NTS PHP gate image (Linux)
+        if: runner.os == 'Linux' && matrix.nts-base != ''
+        env:
+          PHP_SRC: ${{ matrix.php-src }}
+          PHP_SRC_SHA256: ${{ matrix.php-src-sha256 }}
+          NTS_BASE: ${{ matrix.nts-base }}
+          OLDEST_IMAGE: ${{ matrix.oldest-image }}
+        run: |
+          set -euo pipefail
+          built=$(.release-tools/scripts/build-nts-php-image.sh "$PHP_SRC" "$PHP_SRC_SHA256" "$NTS_BASE")
+          test "$built" = "$OLDEST_IMAGE"
+
+      - name: Gate on the oldest and newest patch (Linux)
+        if: runner.os == 'Linux'
+        env:
+          OLDEST_IMAGE: ${{ matrix.oldest-image }}
+          NEWEST_IMAGE: ${{ matrix.newest-image }}
+          CLICKHOUSE_HOST: 127.0.0.1
+          CLICKHOUSE_PORT: 9000
+          CLICKHOUSE_USER: test
+          CLICKHOUSE_PASSWD: test
+        run: |
+          .release-tools/scripts/prebuilt-abi-smoke.sh \
+            "$RUNNER_TEMP/packaged/clickhouse.so" "$OLDEST_IMAGE" "$NEWEST_IMAGE"
+
+      # No ClickHouse server on the macOS runner, so selectToStream() cannot
+      # run here. Instead, reject any import that setup-php's current patch
+      # exports and the oldest patch does not: that is the symbol class a
+      # newer-header build picks up. Both PHPs must also load the module.
+      - name: Gate on the oldest and newest patch (macOS)
+        if: runner.os == 'macOS'
+        env:
+          PHP_SRC: ${{ matrix.php-src }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          module="$RUNNER_TEMP/packaged/clickhouse.so"
+          oldest_php="$RUNNER_TEMP/php/bin/php"
+          newest_php=$(command -v php)
+          test "$newest_php" != "$oldest_php"
+          work=$(mktemp -d)
+
+          exports() {
+            {
+              nm -gU "$1"
+              otool -L "$1" | awk 'NR > 1 && $1 ~ /libphp/ { print $1 }' | while read -r lib; do
+                nm -gU "$lib"
+              done
+            } | awk 'NF >= 3 { print $NF }' | sort -u
+          }
+          nm -u "$module" | sort -u > "$work/imported"
+          exports "$oldest_php" > "$work/oldest"
+          exports "$newest_php" > "$work/newest"
+          for f in imported oldest newest; do
+            if [[ ! -s "$work/$f" ]]; then
+              echo "::error::no symbols read for $f; refusing to pass the import check"
+              exit 1
+            fi
+          done
+          for f in oldest newest; do
+            if [[ -z "$(comm -12 "$work/imported" "$work/$f")" ]]; then
+              echo "::error::no module import is exported by the $f PHP; refusing to pass the import check"
+              exit 1
+            fi
+          done
+          newest_version=$("$newest_php" -n -r 'echo PHP_VERSION;')
+          comm -23 "$work/newest" "$work/oldest" > "$work/newest-only"
+          echo "$(wc -l < "$work/newest-only" | tr -d ' ') symbols exported by PHP $newest_version and not by PHP $PHP_SRC, e.g.:"
+          grep -E '^_(smart_str|zend|php)_' "$work/newest-only" | head -5 || true
+          newer_only=$(comm -12 "$work/imported" "$work/newest-only")
+          if [[ -n "$newer_only" ]]; then
+            echo "::error::clickhouse.so imports symbols that PHP $PHP_SRC does not export:"
+            printf '%s\n' "$newer_only"
+            exit 1
+          fi
+          echo "import check OK: $(wc -l < "$work/imported" | tr -d ' ') imports, none exported only by PHP $newest_version"
+
+          status=0
+          for php_bin in "$oldest_php" "$newest_php"; do
+            want=$("$php_bin" -n -r 'echo PHP_VERSION;')
+            echo "== load on $php_bin (PHP $want)"
+            set +e
+            out=$("$php_bin" -n -d extension="$module" -r '
+              if (!extension_loaded("clickhouse") || !class_exists("ClickHouse")) {
+                exit(1);
+              }
+              printf("ok php=%s clickhouse=%s\n", PHP_VERSION, phpversion("clickhouse"));
+            ' 2>&1)
+            rc=$?
+            set -e
+            printf '%s\n' "$out"
+            if [[ $rc -ne 0 ]]; then
+              echo "::error::load on PHP $want exited with status $rc"
+              status=1
+            elif grep -qiE 'symbol not found|undefined symbol|warning' <<< "$out"; then
+              echo "::error::load on PHP $want reported a problem"
+              status=1
+            elif ! grep -qF "ok php=$want " <<< "$out"; then
+              echo "::error::load on PHP $want did not report PHP $want"
+              status=1
+            fi
+          done
+          exit "$status"
+
+      - name: Store gated binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prebuilt-${{ matrix.platform.os }}-php${{ matrix.php }}
+          path: ${{ runner.temp }}/dist/${{ steps.package.outputs.name }}
+          if-no-files-found: error
+          retention-days: 7
