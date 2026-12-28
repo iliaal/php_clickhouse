@@ -44,6 +44,21 @@ void ch_read_cache_clear(ch_read_cache *cache);
 int ch_read_value(zval *out, const chc_type *type, const chc_column *column,
                  size_t row, zend_long flags, unsigned depth, ch_read_cache *cache);
 
+/* One column of a block. Plain numbers and strings are resolved once here, so
+ * their cells skip the type dispatch of ch_read_value(). */
+typedef struct {
+	const chc_type *type;
+	const chc_column *column;
+	chc_kind kind;                /* CHC_VOID: only ch_read_value() reads this column */
+	const uint8_t *null_map;      /* NULL unless the column is Nullable */
+	const chc_column *values;
+} ch_read_plan;
+
+void ch_read_plan_init(ch_read_plan *plan, const chc_type *type, const chc_column *column,
+                       size_t rows, zend_long flags);
+/* For a row below the planned count, and a kind other than CHC_VOID. */
+int ch_read_planned(zval *out, const ch_read_plan *plan, size_t row);
+
 /* The returned tree owns data and its normalized outgoing type. Returns SUCCESS,
  * CH_TYPE_LOCAL_ERROR, FAILURE for Stringable, or CH_TYPE_JSON_CALLBACK_ERROR. */
 int ch_build_column(ch_owned_column **out, const chc_type *type,

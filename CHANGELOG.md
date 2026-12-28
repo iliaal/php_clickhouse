@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `select()`, `selectStatement()`, `selectStream()` and `selectStreamCallback()` resolve plain number, `Bool`, `DateTime` and `String`
+  columns once per block, not per cell. `select()` of 100,000 rows: eight numbers 27.5 -> 17.6 ms, eight mixed columns 34.1 -> 26.5 ms
+  (median of 9 process pairs, PHP 8.3.6, ClickHouse 26.6.2.81, compression off, Linux x86-64 Xeon @ 2.10GHz).
 - `selectStream()` and `selectStreamCallback()` rows of a block share their column names, and `selectStream()` rows also share
   repeated `LowCardinality` and `Enum` strings, as `select()` rows do. 100,000 rows of eight columns: `foreach` 43.5 -> 31.0 ms,
   callback 52.7 -> 40.8 ms, `iterator_to_array()` 85.0 -> 43.7 MB (median of 45, PHP 8.3.6, Linux x86-64 Xeon @ 2.10GHz).
