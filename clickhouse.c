@@ -1215,10 +1215,11 @@ PHP_METHOD(ClickHouseException, getServerCode)
 	zval temporary;
 	zval *property;
 	if (zend_parse_parameters_none() == FAILURE) return;
+	ZVAL_UNDEF(&temporary);
 	property = sc_zend_read_property(clickhouse_exception_ce, getThis(), "server_code", sizeof("server_code") - 1, 0, &temporary);
 	if (property) ZVAL_DEREF(property);
-	if (property && Z_TYPE_P(property) == IS_LONG) RETURN_LONG(Z_LVAL_P(property));
-	RETURN_LONG(0);
+	RETVAL_LONG(property && Z_TYPE_P(property) == IS_LONG ? Z_LVAL_P(property) : 0);
+	if (!Z_ISUNDEF(temporary)) zval_ptr_dtor(&temporary);
 }
 
 PHP_METHOD(ClickHouseException, getServerName)
@@ -1226,10 +1227,12 @@ PHP_METHOD(ClickHouseException, getServerName)
 	zval temporary;
 	zval *property;
 	if (zend_parse_parameters_none() == FAILURE) return;
+	ZVAL_UNDEF(&temporary);
 	property = sc_zend_read_property(clickhouse_exception_ce, getThis(), "server_name", sizeof("server_name") - 1, 0, &temporary);
 	if (property) ZVAL_DEREF(property);
-	if (property && Z_TYPE_P(property) == IS_STRING) RETURN_STR_COPY(Z_STR_P(property));
-	RETURN_NULL();
+	if (property && Z_TYPE_P(property) == IS_STRING) RETVAL_STR_COPY(Z_STR_P(property));
+	else RETVAL_NULL();
+	if (!Z_ISUNDEF(temporary)) zval_ptr_dtor(&temporary);
 }
 
 PHP_METHOD(ClickHouseException, getQueryId)
@@ -1237,8 +1240,10 @@ PHP_METHOD(ClickHouseException, getQueryId)
 	zval temporary;
 	zval *property;
 	if (zend_parse_parameters_none() == FAILURE) return;
+	ZVAL_UNDEF(&temporary);
 	property = sc_zend_read_property(clickhouse_exception_ce, getThis(), "query_id", sizeof("query_id") - 1, 0, &temporary);
 	if (property) ZVAL_DEREF(property);
-	if (property && Z_TYPE_P(property) == IS_STRING) RETURN_STR_COPY(Z_STR_P(property));
-	RETURN_NULL();
+	if (property && Z_TYPE_P(property) == IS_STRING) RETVAL_STR_COPY(Z_STR_P(property));
+	else RETVAL_NULL();
+	if (!Z_ISUNDEF(temporary)) zval_ptr_dtor(&temporary);
 }
