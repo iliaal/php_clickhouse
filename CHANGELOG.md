@@ -50,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Inserts likewise convert `Array(Nullable(T))` of those types, `Array(LowCardinality(T))` and string-keyed `Map` rows without
   a copy. `insert()` of 20,000 rows of 10 cells: `Map(LowCardinality(String), String)` 22.4 -> 14.6 ms, 15.5 -> 7.5 MB extra;
   `Array(Nullable(Float64))` 9.3 -> 6.9 ms, 6.9 -> 2.9 MB (median of 5 process pairs, same versions, settings and Xeon).
+- Inserts also convert those types without a copy in `Tuple`, `Array(Tuple)` and `[key, value]` pair `Map` rows. `insert()` of 20,000
+  rows of 10 `Tuple(String, Float64)`: 47.3 -> 18.0 ms, 17.2 -> 6.7 MB extra, but 39.5 -> 47.6 ms if only the last tuple has its keys
+  out of order (median of 9 process pairs, PHP 8.3.6, ClickHouse 26.6.2.81, compression off, Linux x86-64 Xeon @ 2.10GHz).
 
 - Nonempty `Array(Float32)` and `Array(Float64)` reads with contiguous
   fixed-width elements and available nesting depth convert directly to PHP
