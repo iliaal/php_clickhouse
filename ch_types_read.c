@@ -902,3 +902,72 @@ int ch_read_value(zval *out, const chc_type *type, const chc_column *column,
 {
 	return ch_read_value_context(out, type, column, row, flags, depth, false, cache);
 }
+
+static size_t ch_read_plan_width(chc_kind kind)
+{
+	switch (kind) {
+	case CHC_INT8: case CHC_UINT8: case CHC_BOOL: return 1;
+	case CHC_INT16: case CHC_UINT16: return 2;
+	case CHC_INT32: case CHC_UINT32: case CHC_FLOAT32: return 4;
+	case CHC_INT64: case CHC_UINT64: case CHC_FLOAT64: return 8;
+	default: return 0;
+	}
+}
+
+void ch_read_plan_init(ch_read_plan *plan, const chc_type *type, const chc_column *column,
+	size_t rows, zend_long flags)
+{
+	plan->type = type;
+	plan->column = column;
+	plan->kind = CHC_VOID;
+	plan->null_map = NULL;
+	while (type && chc_type_kind(type) == CHC_SIMPLE_AGGREGATE_FUNCTION) type = chc_type_child(type, 0);
+	if (!type || !column || column->n_rows < rows) return;
+	if (chc_type_kind(type) == CHC_NULLABLE) {
+		if (column->layout != CHC_COL_NULLABLE || !column->nullable.null_map) return;
+		plan->null_map = column->nullable.null_map;
+		column = column->nullable.inner;
+		type = chc_type_child(type, 0);
+		if (!type || !column || column->n_rows < rows) return;
+	}
+	plan->values = column;
+	chc_kind kind = chc_type_kind(type);
+	if (kind == CHC_STRING) {
+		if (column->layout == CHC_COL_STRING) plan->kind = kind;
+		return;
+	}
+	/* A DateTime is its epoch in a UInt32 unless it is formatted. */
+	if (kind == CHC_DATETIME && !(flags & SC_FETCH_DATE_AS_STRINGS)) kind = CHC_UINT32;
+	size_t width = ch_read_plan_width(kind);
+	if (width && column->layout == CHC_COL_FIXED && column->fixed.elem_size == width &&
+		column->fixed.data && rows <= SIZE_MAX / width) plan->kind = kind;
+}
+
+int ch_read_planned(zval *out, const ch_read_plan *plan, size_t row)
+{
+	ZVAL_UNDEF(out);
+	if (EG(exception)) return FAILURE;
+	if (plan->null_map && plan->null_map[row]) { ZVAL_NULL(out); return SUCCESS; }
+	if (plan->kind == CHC_STRING) {
+		const char *bytes;
+		size_t length;
+		if (ch_read_string_view(plan->values, row, &bytes, &length) == FAILURE) return FAILURE;
+		ZVAL_STRINGL(out, bytes, length);
+		return SUCCESS;
+	}
+	const unsigned char *data = (const unsigned char *)plan->values->fixed.data;
+	switch (plan->kind) {
+	case CHC_INT8: ZVAL_LONG(out, (zend_long)ch_read_i64(data + row, 1)); break;
+	case CHC_INT16: ZVAL_LONG(out, (zend_long)ch_read_i64(data + row * 2, 2)); break;
+	case CHC_INT32: ZVAL_LONG(out, (zend_long)ch_read_i64(data + row * 4, 4)); break;
+	case CHC_INT64: ch_read_signed(out, ch_read_i64(data + row * 8, 8)); break;
+	case CHC_UINT8: ZVAL_LONG(out, data[row]); break;
+	case CHC_UINT16: ZVAL_LONG(out, (zend_long)ch_read_le(data + row * 2, 2)); break;
+	case CHC_UINT32: ch_read_unsigned(out, ch_read_le(data + row * 4, 4)); break;
+	case CHC_UINT64: ch_read_unsigned(out, ch_read_le(data + row * 8, 8)); break;
+	case CHC_FLOAT32: ZVAL_DOUBLE(out, ch_read_float32(data + row * 4)); break;
+	case CHC_FLOAT64: ZVAL_DOUBLE(out, ch_read_float64(data + row * 8)); break;
+	default: ZVAL_BOOL(out, data[row] != 0); break;
+	}
+	return SUCCESS;
+}
