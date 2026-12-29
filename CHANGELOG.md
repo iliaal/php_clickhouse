@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `select()` and the row iterators read `Array` elements and `Map` keys and values that are plain numbers, `Bool`, `DateTime` epochs or
+  `String` without a type lookup for each. `select()` of 2,000 `Array(Int32)` cells of 256: 7.6 -> 3.1 ms; 20,000 `Array(UInt64)` of 8:
+  4.3 -> 2.8 ms; 20,000 `Map(String, String)` of 5: 8.5 -> 7.7 ms (fastest of 63, PHP 8.3.6, compression off, Linux x86-64 Xeon @ 2.30GHz).
 - `select()`, `selectStatement()`, `selectStream()` and `selectStreamCallback()` resolve plain number, `Bool`, `DateTime` and `String`
   columns once per block, not per cell. `select()` of 100,000 rows: eight numbers 27.5 -> 17.6 ms, eight mixed columns 34.1 -> 26.5 ms
   (median of 9 process pairs, PHP 8.3.6, ClickHouse 26.6.2.81, compression off, Linux x86-64 Xeon @ 2.10GHz).

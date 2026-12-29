@@ -590,81 +590,74 @@ static int ch_read_array_range(const chc_column *column, size_t row, size_t *beg
 	return SUCCESS;
 }
 
+static zend_always_inline int ch_read_plan_cell(zval *out, const ch_read_plan *plan, size_t row)
+{
+	ZVAL_UNDEF(out);
+	if (EG(exception)) return FAILURE;
+	if (plan->null_map && plan->null_map[row]) { ZVAL_NULL(out); return SUCCESS; }
+	if (plan->kind == CHC_STRING) {
+		const char *bytes;
+		size_t length;
+		if (ch_read_string_view(plan->values, row, &bytes, &length) == FAILURE) return FAILURE;
+		ZVAL_STRINGL(out, bytes, length);
+		return SUCCESS;
+	}
+	const unsigned char *data = (const unsigned char *)plan->values->fixed.data;
+	switch (plan->kind) {
+	case CHC_INT8: ZVAL_LONG(out, (zend_long)ch_read_i64(data + row, 1)); break;
+	case CHC_INT16: ZVAL_LONG(out, (zend_long)ch_read_i64(data + row * 2, 2)); break;
+	case CHC_INT32: ZVAL_LONG(out, (zend_long)ch_read_i64(data + row * 4, 4)); break;
+	case CHC_INT64: ch_read_signed(out, ch_read_i64(data + row * 8, 8)); break;
+	case CHC_UINT8: ZVAL_LONG(out, data[row]); break;
+	case CHC_UINT16: ZVAL_LONG(out, (zend_long)ch_read_le(data + row * 2, 2)); break;
+	case CHC_UINT32: ch_read_unsigned(out, ch_read_le(data + row * 4, 4)); break;
+	case CHC_UINT64: ch_read_unsigned(out, ch_read_le(data + row * 8, 8)); break;
+	case CHC_FLOAT32: ZVAL_DOUBLE(out, ch_read_float32(data + row * 4)); break;
+	case CHC_FLOAT64: ZVAL_DOUBLE(out, ch_read_float64(data + row * 8)); break;
+	default: ZVAL_BOOL(out, data[row] != 0); break;
+	}
+	return SUCCESS;
+}
+
+/* Plan for the elements of a container, which are all below rows. With
+ * CHC_VOID they are read by ch_read_value_context(), as are elements that the
+ * nesting limit might refuse. */
+static void ch_read_elements_init(ch_read_plan *plan, const chc_type *type, const chc_column *column,
+	size_t rows, zend_long flags, unsigned depth)
+{
+	ch_read_plan_init(plan, type, column, rows, flags);
+	if (depth + (plan->null_map ? 1 : 0) >= CH_READ_MAX_DEPTH) plan->kind = CHC_VOID;
+}
+
+static zend_always_inline int ch_read_element(zval *out, const ch_read_plan *plan, size_t row,
+	zend_long flags, unsigned depth, ch_read_cache *cache)
+{
+	if (plan->kind != CHC_VOID) return ch_read_plan_cell(out, plan, row);
+	return ch_read_value_context(out, plan->type, plan->column, row, flags, depth, true, cache);
+}
+
 static int ch_read_array(zval *out, const chc_type *type, const chc_column *column,
 	size_t row, zend_long flags, unsigned depth, ch_read_cache *cache)
 {
 	size_t begin, end;
 	if (ch_read_array_range(column, row, &begin, &end) == FAILURE) return FAILURE;
 	if (ch_read_array_init(out, end - begin, true, "Array read") == FAILURE) return FAILURE;
-	const chc_type *child = chc_type_child(type, 0);
-	const chc_column *values = column->array.values;
-	chc_kind kind = chc_type_kind(child);
-	/* Byte arrays already have a contiguous one-byte element layout. Check
-	 * the entire range once and keep the ordinary per-element OOM guard.
-	 * Other layouts and exhausted nesting depth use the recursive reader. */
-	if (begin < end && depth + 1 < CH_READ_MAX_DEPTH &&
-		(kind == CHC_UINT8 || kind == CHC_INT8 || kind == CHC_BOOL) &&
-		chc_type_elem_size(child) == 1 && values->layout == CHC_COL_FIXED &&
-		values->fixed.elem_size == 1 && values->fixed.data) {
-		const unsigned char *bytes = (const unsigned char *)values->fixed.data;
+	if (begin == end) return SUCCESS;
+	flags &= SC_FETCH_VALUE_FLAGS;
+	ch_read_plan plan;
+	ch_read_elements_init(&plan, chc_type_child(type, 0), column->array.values, end, flags, depth + 1);
+	int status = SUCCESS;
+	zend_hash_real_init_packed(Z_ARRVAL_P(out));
+	ZEND_HASH_FILL_PACKED(Z_ARRVAL_P(out)) {
 		for (size_t i = begin; i < end; ++i) {
 			zval value;
-			if (ch_read_check_oom() == FAILURE || EG(exception)) return FAILURE;
-			unsigned byte = bytes[i];
-			if (kind == CHC_BOOL) { ZVAL_BOOL(&value, byte != 0); }
-			else { ZVAL_LONG(&value, kind == CHC_INT8 && byte >= 128 ? (zend_long)byte - 256 : (zend_long)byte); }
-			add_next_index_zval(out, &value);
+			status = ch_read_check_oom();
+			if (status == SUCCESS) status = ch_read_element(&value, &plan, i, flags, depth + 1, cache);
+			if (status == FAILURE) break;
+			ZEND_HASH_FILL_ADD(&value);
 		}
-		return SUCCESS;
-	}
-	/* Two-byte signed and unsigned values always fit in a PHP int,
-	 * including on 32-bit builds. Decode explicit little-endian bytes
-	 * rather than relying on alignment or host byte order. */
-	if (begin < end && depth + 1 < CH_READ_MAX_DEPTH &&
-		(kind == CHC_UINT16 || kind == CHC_INT16) &&
-		chc_type_elem_size(child) == 2 && values->layout == CHC_COL_FIXED &&
-		values->fixed.elem_size == 2 && values->fixed.data && end <= SIZE_MAX / 2) {
-		const unsigned char *bytes = (const unsigned char *)values->fixed.data + begin * 2;
-		for (size_t i = begin; i < end; ++i, bytes += 2) {
-			if (ch_read_check_oom() == FAILURE || EG(exception)) return FAILURE;
-			unsigned word = (unsigned)bytes[0] | (unsigned)bytes[1] << 8;
-			add_next_index_long(out, kind == CHC_INT16 && word >= 32768
-				? (zend_long)word - 65536 : (zend_long)word);
-		}
-		return SUCCESS;
-	}
-	/* Floating point arrays have the same fixed layout. Share the scalar
-	 * bit conversion (including signed zero and NaN) and validate the
-	 * entire range before bypassing per-element type dispatch. */
-	if (begin < end && depth + 1 < CH_READ_MAX_DEPTH &&
-		(kind == CHC_FLOAT32 || kind == CHC_FLOAT64) &&
-		values->layout == CHC_COL_FIXED && values->fixed.data) {
-		size_t width = kind == CHC_FLOAT32 ? 4 : 8;
-		if (chc_type_elem_size(child) == width && values->fixed.elem_size == width &&
-			end <= SIZE_MAX / width) {
-			const unsigned char *bytes = (const unsigned char *)values->fixed.data + begin * width;
-			if (kind == CHC_FLOAT32) {
-				for (size_t i = begin; i < end; ++i, bytes += 4) {
-					if (ch_read_check_oom() == FAILURE || EG(exception)) return FAILURE;
-					add_next_index_double(out, ch_read_float32(bytes));
-				}
-			} else {
-				for (size_t i = begin; i < end; ++i, bytes += 8) {
-					if (ch_read_check_oom() == FAILURE || EG(exception)) return FAILURE;
-					add_next_index_double(out, ch_read_float64(bytes));
-				}
-			}
-			return SUCCESS;
-		}
-	}
-	for (size_t i = begin; i < end; ++i) {
-		zval value;
-		if (ch_read_check_oom() == FAILURE) return FAILURE;
-		if (ch_read_value_context(&value, child, values, i,
-			flags & SC_FETCH_VALUE_FLAGS, depth + 1, true, cache) == FAILURE) return FAILURE;
-		add_next_index_zval(out, &value);
-	}
-	return SUCCESS;
+	} ZEND_HASH_FILL_END();
+	return status;
 }
 
 static int ch_read_tuple(zval *out, const chc_type *type, const chc_column *column,
@@ -777,12 +770,17 @@ static int ch_read_map(zval *out, const chc_type *type, const chc_column *column
 		if (!ch_read_map_scalar(chc_type_kind(value_type))) return ch_read_type_error("Map read: unsupported value type ", value_type);
 	}
 	if (ch_read_array_init(out, end - begin, (flags & SC_FETCH_MAP_AS_PAIRS) != 0, "Map read") == FAILURE) return FAILURE;
+	if (begin == end) return SUCCESS;
+	flags &= SC_FETCH_VALUE_FLAGS;
+	unsigned child_depth = (flags & SC_FETCH_MAP_AS_PAIRS) ? depth + 1 : depth;
+	ch_read_plan key_plan, value_plan;
+	ch_read_elements_init(&key_plan, key_type, keys, end, flags, child_depth);
+	ch_read_elements_init(&value_plan, value_type, values, end, flags, child_depth);
 	for (size_t i = begin; i < end; ++i) {
 		zval key, value;
 		if (ch_read_check_oom() == FAILURE) return FAILURE;
-		unsigned child_depth = (flags & SC_FETCH_MAP_AS_PAIRS) ? depth + 1 : depth;
-		if (ch_read_value_context(&key, key_type, keys, i, flags & SC_FETCH_VALUE_FLAGS, child_depth, true, cache) == FAILURE) return FAILURE;
-		if (ch_read_value_context(&value, value_type, values, i, flags & SC_FETCH_VALUE_FLAGS, child_depth, true, cache) == FAILURE) {
+		if (ch_read_element(&key, &key_plan, i, flags, child_depth, cache) == FAILURE) return FAILURE;
+		if (ch_read_element(&value, &value_plan, i, flags, child_depth, cache) == FAILURE) {
 			zval_ptr_dtor(&key);
 			return FAILURE;
 		}
@@ -945,29 +943,5 @@ void ch_read_plan_init(ch_read_plan *plan, const chc_type *type, const chc_colum
 
 int ch_read_planned(zval *out, const ch_read_plan *plan, size_t row)
 {
-	ZVAL_UNDEF(out);
-	if (EG(exception)) return FAILURE;
-	if (plan->null_map && plan->null_map[row]) { ZVAL_NULL(out); return SUCCESS; }
-	if (plan->kind == CHC_STRING) {
-		const char *bytes;
-		size_t length;
-		if (ch_read_string_view(plan->values, row, &bytes, &length) == FAILURE) return FAILURE;
-		ZVAL_STRINGL(out, bytes, length);
-		return SUCCESS;
-	}
-	const unsigned char *data = (const unsigned char *)plan->values->fixed.data;
-	switch (plan->kind) {
-	case CHC_INT8: ZVAL_LONG(out, (zend_long)ch_read_i64(data + row, 1)); break;
-	case CHC_INT16: ZVAL_LONG(out, (zend_long)ch_read_i64(data + row * 2, 2)); break;
-	case CHC_INT32: ZVAL_LONG(out, (zend_long)ch_read_i64(data + row * 4, 4)); break;
-	case CHC_INT64: ch_read_signed(out, ch_read_i64(data + row * 8, 8)); break;
-	case CHC_UINT8: ZVAL_LONG(out, data[row]); break;
-	case CHC_UINT16: ZVAL_LONG(out, (zend_long)ch_read_le(data + row * 2, 2)); break;
-	case CHC_UINT32: ch_read_unsigned(out, ch_read_le(data + row * 4, 4)); break;
-	case CHC_UINT64: ch_read_unsigned(out, ch_read_le(data + row * 8, 8)); break;
-	case CHC_FLOAT32: ZVAL_DOUBLE(out, ch_read_float32(data + row * 4)); break;
-	case CHC_FLOAT64: ZVAL_DOUBLE(out, ch_read_float64(data + row * 8)); break;
-	default: ZVAL_BOOL(out, data[row] != 0); break;
-	}
-	return SUCCESS;
+	return ch_read_plan_cell(out, plan, row);
 }
