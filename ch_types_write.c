@@ -128,6 +128,31 @@ static void ch_allocate_children(ch_owned_column *column, size_t count)
 	column->child_views = ecalloc(count ? count : 1, sizeof(*column->child_views));
 }
 
+/* Publish composite wire views only after all of their children are built. */
+static void ch_finish_array(ch_owned_column *column)
+{
+	column->column.layout = CHC_COL_ARRAY;
+	column->column.array.offsets = column->offsets;
+	column->column.array.values = &column->children[0]->column;
+}
+
+static void ch_finish_tuple(ch_owned_column *column)
+{
+	for (size_t i = 0; i < column->child_count; ++i) {
+		column->child_views[i] = &column->children[i]->column;
+	}
+	column->column.layout = CHC_COL_TUPLE;
+	column->column.tuple.arity = column->child_count;
+	column->column.tuple.children = column->child_views;
+}
+
+static void ch_finish_nullable(ch_owned_column *column)
+{
+	column->column.layout = CHC_COL_NULLABLE;
+	column->column.nullable.null_map = column->nulls;
+	column->column.nullable.inner = &column->children[0]->column;
+}
+
 static void ch_release_values(ch_owned_column *column)
 {
 	if (!Z_ISUNDEF(column->values)) {
@@ -1039,9 +1064,7 @@ static int ch_build_array(ch_owned_column *column, const chc_type *type, unsigne
 	} ZEND_HASH_FOREACH_END();
 	CH_WRITE_TRY(ch_build_column_inner(&column->children[0], inner, Z_ARRVAL(column->temporary), depth + 1, allow_null, &groups));
 done:
-	column->column.layout = CHC_COL_ARRAY;
-	column->column.array.offsets = column->offsets;
-	column->column.array.values = &column->children[0]->column;
+	ch_finish_array(column);
 	return SUCCESS;
 }
 
@@ -1076,11 +1099,8 @@ static int ch_build_tuple(ch_owned_column *column, const chc_type *type, unsigne
 	for (size_t field = 0; field < arity; ++field) {
 		zval *fields = zend_hash_index_find(Z_ARRVAL(column->temporary), field);
 		CH_WRITE_TRY(ch_build_column_inner(&column->children[field], chc_type_child(type, field), Z_ARRVAL_P(fields), depth + 1, allow_null, groups));
-		column->child_views[field] = &column->children[field]->column;
 	}
-	column->column.layout = CHC_COL_TUPLE;
-	column->column.tuple.arity = arity;
-	column->column.tuple.children = column->child_views;
+	ch_finish_tuple(column);
 	return SUCCESS;
 }
 
@@ -1294,9 +1314,7 @@ static int ch_build_row_cells(ch_owned_column **out, const chc_type *type, HashT
 			column->nulls[cell++] = Z_TYPE_P(entry) == IS_NULL;
 		} CH_ROW_CELLS_FOREACH_END();
 		CH_WRITE_TRY(ch_build_row_cells(&column->children[0], chc_type_child(type, 0), rows, cells, true, map));
-		column->column.layout = CHC_COL_NULLABLE;
-		column->column.nullable.null_map = column->nulls;
-		column->column.nullable.inner = &column->children[0]->column;
+		ch_finish_nullable(column);
 	} else if (kind == CHC_LOW_CARDINALITY) {
 		ch_low_cardinality state;
 		CH_WRITE_TRY(ch_low_cardinality_start(&state, column, type));
@@ -1392,9 +1410,7 @@ static int ch_build_tuple_cells(ch_owned_column **out, const chc_type *type, zva
 		column->nulls = safe_emalloc(cells, 1, 1);
 		for (cell = 0; cell < cells; ++cell) column->nulls[cell] = Z_TYPE_P(CH_TUPLE_CELL) == IS_NULL;
 		CH_WRITE_TRY(ch_build_tuple_cells(&column->children[0], chc_type_child(type, 0), tuples, cells, field, true));
-		column->column.layout = CHC_COL_NULLABLE;
-		column->column.nullable.null_map = column->nulls;
-		column->column.nullable.inner = &column->children[0]->column;
+		ch_finish_nullable(column);
 	} else if (kind == CHC_LOW_CARDINALITY) {
 		ch_low_cardinality state;
 		CH_WRITE_TRY(ch_low_cardinality_start(&state, column, type));
@@ -1429,13 +1445,10 @@ static int ch_build_tuple_fields(ch_owned_column *column, const chc_type *type, 
 			zval_ptr_dtor(&column->temporary);
 			ZVAL_UNDEF(&column->temporary);
 		}
-		column->child_views[field] = &column->children[field]->column;
 	}
 	efree(column->data);
 	column->data = NULL;
-	column->column.layout = CHC_COL_TUPLE;
-	column->column.tuple.arity = column->child_count;
-	column->column.tuple.children = column->child_views;
+	ch_finish_tuple(column);
 	return SUCCESS;
 }
 
@@ -1647,7 +1660,7 @@ static int ch_build_map(ch_owned_column *column, const chc_type *type, unsigned 
 			tuple->data = pairs;
 			ch_allocate_children(tuple, 2);
 			CH_WRITE_TRY(ch_build_tuple_fields(tuple, type, depth, allow_null, &child_groups));
-			goto done;
+			goto array_done;
 		}
 	}
 	array_init_size(&column->temporary, 2);
@@ -1692,14 +1705,9 @@ static int ch_build_map(ch_owned_column *column, const chc_type *type, unsigned 
 		CH_WRITE_TRY(ch_build_map_leaf(&tuple->children[1], value_type, Z_ARRVAL_P(values), depth, allow_null, false, any_pairs ? column : NULL));
 	}
 done:
-	tuple->column.layout = CHC_COL_TUPLE;
-	tuple->column.tuple.arity = 2;
-	tuple->column.tuple.children = tuple->child_views;
-	tuple->child_views[0] = &tuple->children[0]->column;
-	tuple->child_views[1] = &tuple->children[1]->column;
-	column->column.layout = CHC_COL_ARRAY;
-	column->column.array.offsets = column->offsets;
-	column->column.array.values = &tuple->column;
+	ch_finish_tuple(tuple);
+array_done:
+	ch_finish_array(column);
 	return SUCCESS;
 }
 
@@ -1712,7 +1720,6 @@ static int ch_build_geo(ch_owned_column *column, unsigned level, bool allow_null
 		for (size_t i = 0; i < 2; ++i) {
 			ch_new_column(&column->children[i], column->column.n_rows);
 			ch_allocate_fixed(column->children[i], 8);
-			column->child_views[i] = &column->children[i]->column;
 		}
 		ZEND_HASH_FOREACH_VAL(Z_ARRVAL(column->values), value) {
 			ZVAL_DEREF(value);
@@ -1729,9 +1736,7 @@ static int ch_build_geo(ch_owned_column *column, unsigned level, bool allow_null
 			}
 			++row;
 		} ZEND_HASH_FOREACH_END();
-		column->column.layout = CHC_COL_TUPLE;
-		column->column.tuple.arity = 2;
-		column->column.tuple.children = column->child_views;
+		ch_finish_tuple(column);
 	} else {
 		ch_owned_column *child;
 		const char *error = level == 1 ? "Ring must be a PHP array of points" : level == 2 ? "Polygon must be a PHP array of rings" : "MultiPolygon must be a PHP array of polygons";
@@ -1751,9 +1756,7 @@ static int ch_build_geo(ch_owned_column *column, unsigned level, bool allow_null
 		ch_copy_values(&child->values, Z_ARRVAL(column->temporary));
 		CH_WRITE_TRY(ch_build_geo(child, level - 1, allow_null));
 		ch_release_values(child);
-		column->column.layout = CHC_COL_ARRAY;
-		column->column.array.offsets = column->offsets;
-		column->column.array.values = &child->column;
+		ch_finish_array(column);
 	}
 	return SUCCESS;
 }
@@ -1797,9 +1800,7 @@ static int ch_fill_column(ch_owned_column *column, const chc_type *type,
 			} ZEND_HASH_FOREACH_END();
 			result = ch_build_column_inner(&column->children[0], chc_type_child(type, 0), Z_ARRVAL(column->values), depth + 1, true, groups);
 			if (result == SUCCESS) {
-				column->column.layout = CHC_COL_NULLABLE;
-				column->column.nullable.null_map = column->nulls;
-				column->column.nullable.inner = &column->children[0]->column;
+				ch_finish_nullable(column);
 			}
 			break;
 		case CHC_POINT: result = ch_build_geo(column, 0, allow_null); break;
