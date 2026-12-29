@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Non-binary `FixedString` reads skip trailing zero padding in whole words,
+  including nested values and uncached dictionary strings. Selecting the ID
+  and padded 256-byte shipment code from a materialized 16,384-row table
+  sixteen times used 105.467 -> 66.961 ms of client CPU; 128-byte codes used
+  53.540 -> 41.861 ms (median of 11 alternating process pairs, PHP 8.4.28,
+  ClickHouse 26.6.2.81, compression off, AMD EPYC 9V74 Linux x86-64).
+  Full-width and binary controls showed no reliable difference; output is
+  unchanged.
 - `select()` and the row iterators read `Array` elements and `Map` keys and values that are plain numbers, `Bool`, `DateTime` epochs or
   `String` without a type lookup for each. `select()` of 2,000 `Array(Int32)` cells of 256: 7.6 -> 3.1 ms; 20,000 `Array(UInt64)` of 8:
   4.3 -> 2.8 ms; 20,000 `Map(String, String)` of 5: 8.5 -> 7.7 ms (fastest of 63, PHP 8.3.6, compression off, Linux x86-64 Xeon @ 2.30GHz).
