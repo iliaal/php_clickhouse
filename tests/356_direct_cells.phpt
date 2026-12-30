@@ -34,8 +34,16 @@ $types = [
     "String" => [array_map("wire_str", $texts), $texts],
     "DateTime" => $epochs,
     "SimpleAggregateFunction(max, Int16)" => [["\0\0", "\xff\x7f", "\0\x80", "\xfe\xff"], [0, 32767, -32768, -2]],
+    "Date" => [["\0\0", "\x01\0", "\x02\0", "\xff\xff"], [0, 86400, 172800, num("5662224000")]],
+    "Date32" => [["\xff\xff\xff\xff", "\0\0\0\0", "\xff\xff\xff\x7f", "\0\0\0\x80"],
+        [-86400, 0, num("185542587100800"), num("-185542587187200")]],
+    "Time" => [["\xff\xff\xff\xff", "\0\0\0\0", "\xff\xff\xff\x7f", "\0\0\0\x80"], [-1, 0, 2147483647, num("-2147483648")]],
+    "DateTime64(9, 'UTC')" => [[str_repeat("\xff", 8), str_repeat("\0", 8), str_repeat("\xff", 7) . "\x7f", str_repeat("\0", 7) . "\x80"],
+        [-1, 0, num("9223372036854775807"), num("-9223372036854775808")]],
+    "Time64(3)" => [[str_repeat("\xff", 8), str_repeat("\0", 8), "\0\0\0\0\1\0\0\0", "\0\0\0\0\xff\xff\xff\xff"],
+        [-1, 0, num("4294967296"), num("-4294967296")]],
+    "SimpleAggregateFunction(any, Date32)" => [["\xff\xff\xff\xff", "\0\0\0\0", "\x01\0\0\0", "\x02\0\0\0"], [-86400, 0, 86400, 172800]],
     /* These have no direct reader. */
-    "Date" => [["\0\0", "\x01\0", "\x02\0", "\xe8\x03"], [0, 86400, 172800, 86400000]],
     "FixedString(2)" => [["ab", "c\0", "\0\0", "\0d"], ["ab", "c", "", "\0d"]],
 ];
 foreach ($types as $type => list($cells, $values)) {
@@ -88,7 +96,18 @@ $readers = [
         return $rows;
     },
 ];
-$dates = ["DateTime" => [$epochs[0], ["1970-01-01 00:00:00", "2038-01-19 03:14:07", "2038-01-19 03:14:08", "2106-02-07 06:28:15"]]];
+$dates = [
+    "DateTime" => [$epochs[0], ["1970-01-01 00:00:00", "2038-01-19 03:14:07", "2038-01-19 03:14:08", "2106-02-07 06:28:15"]],
+    "Date" => [["\0\0", "\1\0", "\2\0", "\3\0"], ["1970-01-01", "1970-01-02", "1970-01-03", "1970-01-04"]],
+    "Date32" => [["\xff\xff\xff\xff", "\0\0\0\0", "\1\0\0\0", "\2\0\0\0"], ["1969-12-31", "1970-01-01", "1970-01-02", "1970-01-03"]],
+    "Time" => [["\xff\xff\xff\xff", "\0\0\0\0", "\1\0\0\0", "\2\0\0\0"], ["-00:00:01", "00:00:00", "00:00:01", "00:00:02"]],
+    "DateTime64(9, 'UTC')" => [[str_repeat("\xff", 8), str_repeat("\0", 8), wire_u64(1), wire_u64(2)], ["1969-12-31 23:59:59.999999999", "1970-01-01 00:00:00.000000000", "1970-01-01 00:00:00.000000001", "1970-01-01 00:00:00.000000002"]],
+    "Time64(3)" => [[str_repeat("\xff", 8), str_repeat("\0", 8), wire_u64(1), wire_u64(2)], ["-00:00:00.001", "00:00:00.000", "00:00:00.001", "00:00:00.002"]],
+];
+foreach ($dates as $type => [$cells, $values]) {
+    $values[1] = null;
+    $dates["Nullable($type)"] = [$cells, $values];
+}
 foreach ($readers as $name => $reader) {
     foreach ($layouts as $layout => $blocks) {
         $rows = run($types, $blocks, function ($c) use ($reader) { return $reader($c, 0); });
