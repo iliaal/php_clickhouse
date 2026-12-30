@@ -623,7 +623,11 @@ static zend_always_inline int ch_read_plan_cell(zval *out, const ch_read_plan *p
 	case CHC_UINT64: ch_read_unsigned(out, ch_read_le(data + row * 8, 8)); break;
 	case CHC_FLOAT32: ZVAL_DOUBLE(out, ch_read_float32(data + row * 4)); break;
 	case CHC_FLOAT64: ZVAL_DOUBLE(out, ch_read_float64(data + row * 8)); break;
-	default: ZVAL_BOOL(out, data[row] != 0); break;
+	default:
+		if (plan->kind == CHC_DATE) ch_read_signed(out, (int64_t)ch_read_le(data + row * 2, 2) * 86400);
+		else if (plan->kind == CHC_DATE32) ch_read_signed(out, ch_read_i64(data + row * 4, 4) * 86400);
+		else ZVAL_BOOL(out, data[row] != 0);
+		break;
 	}
 	return SUCCESS;
 }
@@ -943,9 +947,25 @@ void ch_read_plan_init(ch_read_plan *plan, const chc_type *type, const chc_colum
 		if (column->layout == CHC_COL_STRING) plan->kind = kind;
 		return;
 	}
-	/* A DateTime is its epoch in a UInt32 unless it is formatted. */
-	if (kind == CHC_DATETIME && !(flags & SC_FETCH_DATE_AS_STRINGS)) kind = CHC_UINT32;
 	size_t width = ch_read_plan_width(kind);
+	/* Raw temporal values need no calendar/scale conversion except dates,
+	 * whose stored days become signed epoch seconds. Keep formatted values
+	 * and invalid fractional precision on the scalar path. */
+	if (!width && !(flags & SC_FETCH_DATE_AS_STRINGS)) {
+		switch (kind) {
+		case CHC_DATE: width = 2; break;
+		case CHC_DATE32: width = 4; break;
+		case CHC_DATETIME: kind = CHC_UINT32; width = 4; break;
+		case CHC_TIME: kind = CHC_INT32; width = 4; break;
+		case CHC_DATETIME64: case CHC_TIME64: {
+			int precision = chc_type_datetime64_scale(type);
+			if (precision < 0 || precision > 9) return;
+			kind = CHC_INT64; width = 8;
+			break;
+		}
+		default: break;
+		}
+	}
 	if (width && column->layout == CHC_COL_FIXED && column->fixed.elem_size == width &&
 		column->fixed.data && rows <= SIZE_MAX / width) plan->kind = kind;
 }

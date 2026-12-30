@@ -78,6 +78,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ClickHouse 26.6.2.81, compression off). Mixed rows including an ID and byte
   and word arrays took 38.26 instead of 46.20 ms; the control without float
   arrays showed no clear change. Returned values and types are unchanged.
+- Unformatted `Date`, `Date32`, `DateTime64`, `Time` and `Time64` reads
+  use the per-column/element plan for fixed-width storage (including nullable
+  values and supported containers), preserving epoch seconds or raw ticks
+  and the existing formatted fallback. Selecting four 32-element temporal
+  arrays from 8,192 materialized shipment rows used 54.4% less client CPU;
+  including a scalar ID and numeric array used 46.2% less (median paired
+  reductions, nine alternating pairs, 16 queries per process, PHP 8.4.28,
+  ClickHouse 26.6.2.81, compression off, AMD EPYC 9V74 Linux x86-64).
+  Formatted and numeric-only controls were noisy; values are unchanged.
 
 ## [0.15.3] - 2026-12-24
 
