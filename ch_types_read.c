@@ -153,6 +153,15 @@ static int ch_read_string(zval *out, const chc_type *type, const chc_column *col
 		if (ch_read_fixed(column, row, length, &fixed) == FAILURE) return FAILURE;
 		bytes = (const char *)fixed;
 		if (!(flags & SC_FETCH_FIXEDSTRING_BINARY)) {
+			/* FixedString columns often store short codes in much wider
+			 * slots. Skip whole zero words without reading before the cell,
+			 * then locate the exact final nonzero byte. */
+			while (length >= sizeof(uint64_t) && bytes[length - 1] == '\0') {
+				uint64_t word;
+				memcpy(&word, bytes + length - sizeof(word), sizeof(word));
+				if (word != 0) break;
+				length -= sizeof(word);
+			}
 			while (length && bytes[length - 1] == '\0') --length;
 		}
 	} else if (ch_read_string_view(column, row, &bytes, &length) == FAILURE) {
