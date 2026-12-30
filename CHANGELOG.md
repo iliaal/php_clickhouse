@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Non-binary `FixedString` reads skip trailing zero padding in whole words,
+  including nested values and uncached dictionary strings. Selecting the ID
+  and padded 256-byte shipment code from a materialized 16,384-row table
+  sixteen times used 105.467 -> 66.961 ms of client CPU; 128-byte codes used
+  53.540 -> 41.861 ms (median of 11 alternating process pairs, PHP 8.4.28,
+  ClickHouse 26.6.2.81, compression off, AMD EPYC 9V74 Linux x86-64).
+  Full-width and binary controls showed no reliable difference; output is
+  unchanged.
 - Inserts convert `UUID`, `Int128` and `UInt128` text, and text and integers for `Decimal` columns, faster. `insert()` of 50,000 rows into
   one column of a `Null` table: `Decimal(18,4)` text 11.0 -> 5.1 ms, `Decimal(38,18)` text 26.3 -> 7.5 ms, `UUID` 15.1 -> 6.6 ms
   (median of 9 process pairs, PHP 8.3.6, ClickHouse 26.6.2.81, compression off, Linux x86-64 Xeon @ 2.10GHz).
