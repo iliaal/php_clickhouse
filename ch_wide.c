@@ -87,32 +87,6 @@ ch_uint128 ch_u128_from_u64(uint64_t value)
 	return result;
 }
 
-int ch_u128_mul10_add(ch_uint128 *value, unsigned digit)
-{
-	uint32_t limbs[4];
-	uint64_t carry = digit;
-
-	if (value == NULL || digit > 9) {
-		return -1;
-	}
-	limbs[0] = (uint32_t)value->lo;
-	limbs[1] = (uint32_t)(value->lo >> 32);
-	limbs[2] = (uint32_t)value->hi;
-	limbs[3] = (uint32_t)(value->hi >> 32);
-	for (size_t i = 0; i < 4; ++i) {
-		uint64_t product = (uint64_t)limbs[i] * 10 + carry;
-		limbs[i] = (uint32_t)product;
-		carry = product >> 32;
-	}
-	if (carry != 0) {
-		return -2;
-	}
-	assert(digit <= 9);
-	value->lo = (uint64_t)limbs[0] | ((uint64_t)limbs[1] << 32);
-	value->hi = (uint64_t)limbs[2] | ((uint64_t)limbs[3] << 32);
-	return 0;
-}
-
 unsigned ch_u128_div10(ch_uint128 *value)
 {
 	uint32_t limbs[4];

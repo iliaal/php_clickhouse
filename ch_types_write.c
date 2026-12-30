@@ -703,12 +703,32 @@ static int ch_temporal_cell(zval *value, const chc_type *type, bool allow_null, 
 	return SUCCESS;
 }
 
+/* Each hex digit's value plus one; 0 marks any other byte. */
+static const uint8_t ch_hex_values[256] = {
+	['0'] = 1, ['1'] = 2, ['2'] = 3, ['3'] = 4, ['4'] = 5, ['5'] = 6, ['6'] = 7, ['7'] = 8, ['8'] = 9, ['9'] = 10,
+	['a'] = 11, ['b'] = 12, ['c'] = 13, ['d'] = 14, ['e'] = 15, ['f'] = 16,
+	['A'] = 11, ['B'] = 12, ['C'] = 13, ['D'] = 14, ['E'] = 15, ['F'] = 16,
+};
+
+/* Appends the hex digits to *out. False when one of them is another byte. */
+static bool ch_append_hex(const char *text, size_t length, uint64_t *out)
+{
+	uint64_t number = *out;
+	for (size_t i = 0; i < length; ++i) {
+		unsigned digit = ch_hex_values[(unsigned char)text[i]];
+		if (!digit) return false;
+		number = number << 4 | (digit - 1);
+	}
+	*out = number;
+	return true;
+}
+
 static int ch_uuid_cell(zval *value, bool allow_null, uint8_t *out, const char *error)
 {
 	zend_string *string;
+	const char *text;
 	uint64_t high = 0, low = 0;
-	size_t digits = 0;
-	bool dashed;
+	bool dashed, valid;
 	ZVAL_DEREF(value);
 	if (Z_TYPE_P(value) == IS_NULL) {
 		if (!allow_null) return ch_write_error("null cannot be assigned to non-Nullable column UUID");
@@ -716,24 +736,19 @@ static int ch_uuid_cell(zval *value, bool allow_null, uint8_t *out, const char *
 	}
 	string = ch_value_string(value);
 	if (!string) return FAILURE;
-	dashed = ZSTR_LEN(string) == 36 && ZSTR_VAL(string)[8] == '-' && ZSTR_VAL(string)[13] == '-' && ZSTR_VAL(string)[18] == '-' && ZSTR_VAL(string)[23] == '-';
-	if (!dashed && ZSTR_LEN(string) != 32) goto invalid;
-	for (size_t i = 0; i < ZSTR_LEN(string); ++i) {
-		char c = ZSTR_VAL(string)[i];
-		int digit;
-		if (dashed && (i == 8 || i == 13 || i == 18 || i == 23)) continue;
-		digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-		if (digit < 0) goto invalid;
-		if (digits++ < 16) high = (high << 4) | (unsigned)digit;
-		else low = (low << 4) | (unsigned)digit;
+	text = ZSTR_VAL(string);
+	dashed = ZSTR_LEN(string) == 36 && text[8] == '-' && text[13] == '-' && text[18] == '-' && text[23] == '-';
+	if (dashed) {
+		valid = ch_append_hex(text, 8, &high) && ch_append_hex(text + 9, 4, &high) && ch_append_hex(text + 14, 4, &high) &&
+			ch_append_hex(text + 19, 4, &low) && ch_append_hex(text + 24, 12, &low);
+	} else {
+		valid = ZSTR_LEN(string) == 32 && ch_append_hex(text, 16, &high) && ch_append_hex(text + 16, 16, &low);
 	}
+	zend_string_release(string);
+	if (!valid) return ch_write_error("%s", error);
 	ch_store_le(out, high, 8);
 	ch_store_le(out + 8, low, 8);
-	zend_string_release(string);
 	return SUCCESS;
-invalid:
-	zend_string_release(string);
-	return ch_write_error("%s", error);
 }
 
 static int ch_ip_cell(zval *value, bool ipv6, bool allow_null, uint8_t *out)

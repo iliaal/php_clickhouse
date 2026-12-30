@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ClickHouse 26.6.2.81, compression off, AMD EPYC 9V74 Linux x86-64).
   Full-width and binary controls showed no reliable difference; output is
   unchanged.
+- Inserts convert `UUID`, `Int128` and `UInt128` text, and text and integers for `Decimal` columns, faster. `insert()` of 50,000 rows into
+  one column of a `Null` table: `Decimal(18,4)` text 11.0 -> 5.1 ms, `Decimal(38,18)` text 26.3 -> 7.5 ms, `UUID` 15.1 -> 6.6 ms
+  (median of 9 process pairs, PHP 8.3.6, ClickHouse 26.6.2.81, compression off, Linux x86-64 Xeon @ 2.10GHz).
 - `select()` and the row iterators read `Array` elements and `Map` keys and values that are plain numbers, `Bool`, `DateTime` epochs or
   `String` without a type lookup for each. `select()` of 2,000 `Array(Int32)` cells of 256: 7.6 -> 3.1 ms; 20,000 `Array(UInt64)` of 8:
   4.3 -> 2.8 ms; 20,000 `Map(String, String)` of 5: 8.5 -> 7.7 ms (fastest of 63, PHP 8.3.6, compression off, Linux x86-64 Xeon @ 2.30GHz).
