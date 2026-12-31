@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reconnect also failed, `insert()`, `writeStart()` and `insertFromStream()`
   reconnect. With `ping_before_query` off they threw "connection is closed"
   after the server was back, until another kind of query reconnected.
+- Float and `Point` strings, and associative `Map` float keys, are read with
+  `.` as the decimal point under any `LC_NUMERIC` locale. A comma-decimal
+  locale made inserts reject `"1.5"` and accept `"1,5"`. Values in the
+  subnormal range, such as `"4.9e-324"`, are now accepted.
 
 ### Performance
 
