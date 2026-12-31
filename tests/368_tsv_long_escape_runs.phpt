@@ -27,6 +27,17 @@ foreach ([1, 7, 8, 9, 63, 64, 65, 127, 128, 256, 4096] as $length) {
     $values[] = $plain . "\t" . $plain . "\\" . $plain . "\0";
     $values[] = $plain . "\t\n\r\\\0" . $plain;
 }
+// Many escape-separated runs defeat an unbounded memchr scan of the
+// suffix. Cover each escaped byte and both sides of the scan window.
+foreach ([7, 8, 63, 64, 65, 255, 256, 257, 511, 512] as $gap) {
+    foreach (["\\", "\t", "\n", "\r", "\0"] as $special) {
+        foreach ([4096, 8192, 16384] as $size) {
+            $values[] = str_repeat(str_repeat('x', $gap) . $special,
+                intdiv($size, $gap + 1));
+        }
+    }
+}
+$values[] = str_repeat(str_repeat("x", 63) . "\n", 16384);
 $values[] = implode('', array_map('chr', range(0, 255)));
 $values[] = null;
 $header = str_repeat('dispatch', 10) . "\tline\nnext\\suffix";

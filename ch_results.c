@@ -922,16 +922,24 @@ static const chc_type *ch_stream_unsupported(const chc_type *type)
 	}
 }
 
-/* Find the first escaped byte in a bounded span. memchr can scan long
- * text runs in bulk, including embedded NULs. */
+/* Search fixed-size windows so a cell with many lines cannot repeatedly
+ * rescan its entire suffix for an escape byte that never occurs. */
+#define CH_TSV_SCAN_WINDOW 256
 static const char *ch_tsv_special(const char *data, size_t length)
 {
 	static const unsigned char special[] = {'\\', '\t', '\n', '\r', '\0'};
-	for (size_t i = 0; i < sizeof(special); ++i) {
-		const char *found = memchr(data, special[i], length);
-		if (found) length = (size_t)(found - data);
+	while (length != 0) {
+		size_t span = length < CH_TSV_SCAN_WINDOW ? length : CH_TSV_SCAN_WINDOW;
+		size_t next = span;
+		for (size_t i = 0; i < sizeof(special); ++i) {
+			const char *found = memchr(data, special[i], next);
+			if (found) next = (size_t)(found - data);
+		}
+		if (next != span) return data + next;
+		data += span;
+		length -= span;
 	}
-	return data + length;
+	return data;
 }
 
 static inline const char *ch_tsv_escape_byte(char byte)
@@ -946,31 +954,45 @@ static inline const char *ch_tsv_escape_byte(char byte)
 	}
 }
 
+static zend_never_inline void ch_tsv_escape_scalar(smart_str *buffer, const char *data, size_t length)
+{
+	size_t start = 0;
+	for (size_t i = 0; i < length; ++i) {
+		const char *escape;
+		switch (data[i]) {
+			case '\\': escape = "\\\\"; break;
+			case '\t': escape = "\\t"; break;
+			case '\n': escape = "\\n"; break;
+			case '\r': escape = "\\r"; break;
+			case '\0': escape = "\\0"; break;
+			default: continue;
+		}
+		if (i != start) smart_str_appendl(buffer, data + start, i - start);
+		smart_str_appendl(buffer, escape, 2);
+		start = i + 1;
+	}
+	if (length != start) smart_str_appendl(buffer, data + start, length - start);
+}
+
 static void ch_tsv_escape(smart_str *buffer, const char *data, size_t length)
 {
 	/* Long runs can be copied directly. Switch to the byte loop for
 	 * dense escapes or the short tail without scanning every byte twice. */
+	bool previous_near = false;
 	while (length >= 64 && !ch_tsv_escape_byte(data[0])) {
 		size_t next = (size_t)(ch_tsv_special(data, length) - data);
 		if (next == length) {
 			smart_str_appendl(buffer, data, length);
 			return;
 		}
-		if (next < 8) break;
+		if (next < 8 || (previous_near && next < 64)) break;
+		previous_near = next < 64;
 		smart_str_appendl(buffer, data, next);
 		smart_str_appendl(buffer, ch_tsv_escape_byte(data[next]), 2);
 		data += next + 1;
 		length -= next + 1;
 	}
-	size_t start = 0;
-	for (size_t i = 0; i < length; ++i) {
-		const char *escape = ch_tsv_escape_byte(data[i]);
-		if (!escape) continue;
-		if (i != start) smart_str_appendl(buffer, data + start, i - start);
-		smart_str_appendl(buffer, escape, 2);
-		start = i + 1;
-	}
-	if (length != start) smart_str_appendl(buffer, data + start, length - start);
+	ch_tsv_escape_scalar(buffer, data, length);
 }
 
 static inline void ch_csv_quote_bytes(smart_str *buffer, const char *data, size_t length)
