@@ -11,7 +11,7 @@ clickhouse_skip_if_no_server();
 <?php
 require __DIR__ . '/_clickhouse.inc';
 
-class Replace367 {
+class Replace372 {
     function __toString(): string {
         global $t;
         $t = ['changed', 'changed'];
@@ -21,23 +21,23 @@ class Replace367 {
     }
 }
 
-function insert367(array $rows): void {
+function insert372(array $rows): void {
     unset($GLOBALS['GLOBALS']);
     $client = new ClickHouse(clickhouse_test_config());
     $client->setDatabase('default');
-    $client->execute('DROP TABLE IF EXISTS test_367');
-    $client->execute('CREATE TABLE test_367 (s String, t String) ENGINE = Memory');
-    $client->insert('test_367', ['s', 't'], $rows);
-    echo json_encode($client->select('SELECT * FROM test_367')), "\n";
-    $client->execute('DROP TABLE test_367');
+    $client->execute('DROP TABLE IF EXISTS test_372');
+    $client->execute('CREATE TABLE test_372 (s String, t String) ENGINE = Memory');
+    $client->insert('test_372', ['s', 't'], $rows);
+    echo json_encode($client->select('SELECT * FROM test_372')), "\n";
+    $client->execute('DROP TABLE test_372');
 }
 
 /* Leaves two rows in the symbol table, which PHP before 8.1 passes itself. */
 (function () {
     foreach (array_keys($GLOBALS) as $name) if ($name !== 'GLOBALS') unset($GLOBALS[$name]);
-    $GLOBALS['s'] = [new Replace367(), 'x'];
+    $GLOBALS['s'] = [new Replace372(), 'x'];
     $GLOBALS['t'] = [str_repeat('y', 3), 'z'];
-    insert367($GLOBALS);
+    insert372($GLOBALS);
 })();
 ?>
 --EXPECT--
