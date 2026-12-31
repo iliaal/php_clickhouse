@@ -180,10 +180,7 @@ and `CLICKHOUSE_ZSTD_PRISTINE` to supply them locally.
 
 ## Releases
 
-Maintainers use `/release-ext` with the repository's
-[`.release-config`](.release-config). The command's playbook lives in the
-maintainer's `~/.claude/commands/release-ext.md`; it is not included in this
-repository.
+Maintainers cut releases with the settings in [`.release-config`](.release-config).
 
 The [Linux/macOS](.github/workflows/release-linux.yml) and
 [Windows](.github/workflows/release-windows.yml) binary workflows run when

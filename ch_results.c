@@ -942,18 +942,47 @@ static void ch_tsv_escape(smart_str *buffer, const char *data, size_t length)
 	if (length != start) smart_str_appendl(buffer, data + start, length - start);
 }
 
+static inline void ch_csv_quote_bytes(smart_str *buffer, const char *data, size_t length)
+{
+	for (size_t i = 0; i < length; ++i) {
+		if (data[i] == '"') smart_str_appendc(buffer, '"');
+		smart_str_appendc(buffer, data[i]);
+	}
+}
+
 static void ch_csv_escape(smart_str *buffer, const char *data, size_t length)
 {
+	/* Long text fields commonly contain a comma or newline but few
+	 * literal quotes. Copy whole runs instead of appending each byte. */
+	if (length >= 64) {
+		const char *end = data + length;
+		const char *q = memchr(data, '"', length);
+		if (!q && !memchr(data, ',', length) && !memchr(data, '\n', length)
+			&& !memchr(data, '\r', length)) {
+			smart_str_appendl(buffer, data, length);
+			return;
+		}
+		smart_str_appendc(buffer, '"');
+		/* A short run predicts dense quotes: retain the byte loop
+		 * for that suffix rather than calling memchr for every quote. */
+		while (q && q - data >= 8) {
+			smart_str_appendl(buffer, data, (size_t)(q - data));
+			smart_str_appendl(buffer, "\"\"", 2);
+			data = q + 1;
+			q = memchr(data, '"', (size_t)(end - data));
+		}
+		if (q) ch_csv_quote_bytes(buffer, data, (size_t)(end - data));
+		else if (data != end) smart_str_appendl(buffer, data, (size_t)(end - data));
+		smart_str_appendc(buffer, '"');
+		return;
+	}
 	bool quote = length == 2 && data[0] == '\\' && data[1] == 'N';
 	for (size_t i = 0; i < length; ++i) {
 		if (data[i] == '"' || data[i] == ',' || data[i] == '\n' || data[i] == '\r') { quote = true; break; }
 	}
 	if (!quote) { smart_str_appendl(buffer, data, length); return; }
 	smart_str_appendc(buffer, '"');
-	for (size_t i = 0; i < length; ++i) {
-		if (data[i] == '"') smart_str_appendc(buffer, '"');
-		smart_str_appendc(buffer, data[i]);
-	}
+	ch_csv_quote_bytes(buffer, data, length);
 	smart_str_appendc(buffer, '"');
 }
 
@@ -970,6 +999,8 @@ static int ch_stream_append_cell(smart_str *buffer, zval *cell, ch_stream_format
 		smart_str_appends(buffer, number);
 		return SUCCESS;
 	}
+	/* PHP casts false to an empty string, which reads back as a missing value. */
+	if (Z_TYPE_P(cell) == IS_FALSE) { smart_str_appendc(buffer, '0'); return SUCCESS; }
 	text = zval_get_string(cell);
 	if (EG(exception)) { if (text) zend_string_release(text); return FAILURE; }
 	if (ch_stream_csv(format)) ch_csv_escape(buffer, ZSTR_VAL(text), ZSTR_LEN(text));

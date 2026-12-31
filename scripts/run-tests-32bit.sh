@@ -45,7 +45,9 @@ docker run --rm --platform linux/386 --network host \
 	"${image}" bash -c '
 set -e
 apt-get update -qq --error-on=any
-apt-get install -y -qq php-cli php-dev gcc make
+apt-get install -y -qq php-cli php-dev gcc make locales
+# 064, 070 and 368 skip themselves without a comma-decimal locale.
+localedef -i de_DE -f UTF-8 de_DE.UTF-8
 mkdir -p /work && cd /work && tar xf /src.tar
 php -r "if (PHP_INT_SIZE !== 4) { fwrite(STDERR, \"not a 32-bit PHP\n\"); exit(1); }"
 php -r "echo \"PHP \", PHP_VERSION, \" (PHP_INT_SIZE=\", PHP_INT_SIZE, \")\n\";"

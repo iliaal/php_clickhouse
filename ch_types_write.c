@@ -313,6 +313,18 @@ static int ch_strict_u64(zval *value, const char *label, bool allow_null, uint64
 	}
 }
 
+/* strtod() takes the locale's decimal point. zend_strtod() always takes '.',
+ * but reads no hexadecimal, infinity or NaN, so those spellings go to strtod(). */
+static double ch_strtod(const char *text, char **end)
+{
+	double number;
+	if (strpbrk(text, "xXnN")) return strtod(text, end);
+	number = zend_strtod(text, (const char **)end);
+	/* PHP builds it without errno, so report overflow and underflow to zero here. */
+	if (!isfinite(number) || (number == 0.0 && strcspn(text, "123456789") < strcspn(text, "eE"))) errno = ERANGE;
+	return number;
+}
+
 static int ch_strict_double(zval *value, const char *label, bool allow_null, double *out)
 {
 	ZVAL_DEREF(value);
@@ -331,7 +343,7 @@ static int ch_strict_double(zval *value, const char *label, bool allow_null, dou
 			double number;
 			if (!Z_STRLEN_P(value)) return ch_write_error("empty string cannot be assigned to %s", label);
 			errno = 0;
-			number = strtod(Z_STRVAL_P(value), &end);
+			number = ch_strtod(Z_STRVAL_P(value), &end);
 			if (errno == ERANGE || end == Z_STRVAL_P(value) || (size_t)(end - Z_STRVAL_P(value)) != Z_STRLEN_P(value) || !isfinite(number)) return ch_write_error("invalid float string for %s", label);
 			*out = number; return SUCCESS;
 		}
@@ -1534,7 +1546,7 @@ static int ch_map_key(zval *out, const chc_type *type, zend_string *key, zend_ul
 		else {
 			char *end;
 			errno = 0;
-			number = strtod(ZSTR_VAL(key), &end);
+			number = ch_strtod(ZSTR_VAL(key), &end);
 			if (errno == ERANGE || end == ZSTR_VAL(key) || (size_t)(end - ZSTR_VAL(key)) != ZSTR_LEN(key)) return ch_write_error("Map float key is not a valid number: %s", ZSTR_VAL(key));
 		}
 		if (kind == CHC_FLOAT32 && (number < -(double)FLT_MAX || number > (double)FLT_MAX)) return ch_write_error("Map key out of range for Float32");
@@ -1650,10 +1662,12 @@ static int ch_build_map(ch_owned_column *column, const chc_type *type, unsigned 
 			zend_hash_move_forward_ex(Z_ARRVAL(column->values), &position);
 		}
 		if (saw_pairs && saw_assoc) return ch_write_error("Map rows must consistently use associative arrays or ordered key/value pairs");
-		if (!saw_pairs) {
+		/* Empty maps have no keys or values to convert. A batch holding no map
+		 * at all still gets the type check. */
+		if (saw_assoc || !column->column.n_rows) {
 			CH_WRITE_TRY(ch_map_associative_check(type));
 			any_assoc = true;
-		} else any_pairs = true;
+		} else if (saw_pairs) any_pairs = true;
 		memset(column->map_shapes + begin, saw_pairs, end - begin);
 	}
 	row_index = 0;

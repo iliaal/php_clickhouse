@@ -35,7 +35,6 @@ size_t ch_u128_format(ch_uint128 value, char out[40]);
 ch_uint128 ch_u128_negate(ch_uint128 value);
 int ch_u128_compare(ch_uint128 left, ch_uint128 right);
 ch_uint128 ch_u128_from_u64(uint64_t value);
-unsigned ch_u128_div10(ch_uint128 *value);
 void ch_u128_load_le(ch_uint128 *value, const unsigned char bytes[16]);
 void ch_u128_store_le(unsigned char bytes[16], ch_uint128 value);
 

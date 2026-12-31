@@ -15,8 +15,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `insertFromStream()` refuses that text for a `Decimal` column with a smaller
   scale. Values from `1e14` to below `1e17` are now written without an
   exponent.
+- `selectToStream()` writes a false `Bool` as `0`. It wrote an empty cell,
+  which read back as a missing value.
+- After a failed `select()`, `execute()` or `resetConnection()` whose
+  reconnect also failed, `insert()`, `writeStart()` and `insertFromStream()`
+  reconnect. With `ping_before_query` off they threw "connection is closed"
+  after the server was back, until another kind of query reconnected.
+- `insertFromStream()` no longer drops empty strings from one-column TSV and
+  CSV input. A blank line is now a row when the only column is `String`,
+  `FixedString` or an `Enum` with an empty name, which includes a trailing
+  blank line. Other column types still skip blank lines.
+- Float and `Point` strings, and associative `Map` float keys, are read with
+  `.` as the decimal point under any `LC_NUMERIC` locale. A comma-decimal
+  locale made inserts reject `"1.5"` and accept `"1,5"`. Values in the
+  subnormal range, such as `"4.9e-324"`, are now accepted.
+- Inserting empty maps into a `Map` column whose values can only be written as
+  ordered pairs, such as `Map(String, Array(String))`, no longer throws
+  "Unsupported Map value type" when the maps of a batch or of one nested array
+  are all empty. A batch that holds no map at all, only empty `Array(Map)`
+  values, is still refused.
 
 ### Performance
+
+- Formatted `Time` and `Time64` reads with fewer than 1,000 whole hours
+  write the hour, minute and second digits directly. Selecting three formatted
+  time columns from 16,384 synthetic shipment rows 72 times used 951.180 ->
+  543.839 ms of client CPU (42.8% less by ratio of medians); mixed rows used
+  775.155 -> 553.842 ms (28.6% less). Medians of nine alternating process
+  pairs, PHP 8.4.28, ClickHouse 26.6.2.81, compression off, AMD EPYC 9V74
+  Linux x86-64. Wider wire values keep the existing formatter; signs,
+  fractional digits, raw reads and returned values are unchanged.
 
 - Non-binary `FixedString` reads skip trailing zero padding in whole words,
   including nested values and uncached dictionary strings. Selecting the ID
@@ -29,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Inserts convert `UUID`, `Int128` and `UInt128` text, and text and integers for `Decimal` columns, faster. `insert()` of 50,000 rows into
   one column of a `Null` table: `Decimal(18,4)` text 11.0 -> 5.1 ms, `Decimal(38,18)` text 26.3 -> 7.5 ms, `UUID` 15.1 -> 6.6 ms
   (median of 9 process pairs, PHP 8.3.6, ClickHouse 26.6.2.81, compression off, Linux x86-64 Xeon @ 2.10GHz).
+- Reads write `Int128`, `UInt128` and `Decimal` text faster when the number, without its decimal point, is 2^64 or more in size.
+  `select()` of 50,000 rows of one column: `Int128` 31.3 -> 8.0 ms, `UInt128` 31.3 -> 7.2 ms, `Decimal(38,18)` 15.4 -> 6.1 ms
+  (median of 9 process pairs, PHP 8.3.6, ClickHouse 26.6.2.81, compression off, Linux x86-64 Xeon @ 2.10GHz).
 - `select()` and the row iterators read `Array` elements and `Map` keys and values that are plain numbers, `Bool`, `DateTime` epochs or
   `String` without a type lookup for each. `select()` of 2,000 `Array(Int32)` cells of 256: 7.6 -> 3.1 ms; 20,000 `Array(UInt64)` of 8:
   4.3 -> 2.8 ms; 20,000 `Map(String, String)` of 5: 8.5 -> 7.7 ms (fastest of 63, PHP 8.3.6, compression off, Linux x86-64 Xeon @ 2.30GHz).
@@ -38,6 +69,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `selectStream()` and `selectStreamCallback()` rows of a block share their column names, and `selectStream()` rows also share
   repeated `LowCardinality` and `Enum` strings, as `select()` rows do. 100,000 rows of eight columns: `foreach` 43.5 -> 31.0 ms,
   callback 52.7 -> 40.8 ms, `iterator_to_array()` 85.0 -> 43.7 MB (median of 45, PHP 8.3.6, Linux x86-64 Xeon @ 2.10GHz).
+- `selectToStream()` CSV and CSVWithNames fields and column headings of
+  at least 64 bytes scan for CSV special bytes and copy runs in bulk;
+  a quoted run shorter than eight bytes returns to the byte-wise loop
+  for the remainder. Exporting the ID, notes and amount from 8,192
+  generated shipment records with quoted handling instructions and
+  newlines sixteen times used 28.0% less client CPU (median paired
+  reduction over eleven alternating process pairs, PHP 8.4.28,
+  ClickHouse 26.6.2.81, compression off, AMD EPYC 9V74 Linux x86-64).
+  Short, quote-dense, numeric and TSV controls had noisy timings; output
+  is unchanged.
 - Nonempty `Array(UInt16)` and `Array(Int16)` reads with contiguous
   two-byte elements and available nesting depth convert directly to PHP
   integers, retaining per-element memory-limit checks and the ordinary

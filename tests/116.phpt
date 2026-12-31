@@ -1,5 +1,5 @@
 --TEST--
-ClickHouse insertFromStream skips blank lines uniformly
+ClickHouse insertFromStream keeps blank lines for one String column and skips them for two
 --EXTENSIONS--
 clickhouse
 --SKIPIF--
@@ -41,7 +41,9 @@ $c->execute("DROP TABLE test.blank_rows");
 $c->execute("DROP TABLE test.blank_rows_2");
 ?>
 --EXPECT--
-rows=2
+rows=4
 row 'alpha' len=5
+row '' len=0
 row 'beta' len=4
+row '' len=0
 blank two-col: NO THROW

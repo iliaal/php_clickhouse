@@ -996,6 +996,7 @@ typedef struct {
 	bool header_seen;
 	bool previous_cr;
 	bool pending_backslash;
+	bool keep_blank_lines;
 	ch_stream_batch *batch;
 } ch_stream_parser;
 
@@ -1024,6 +1025,23 @@ static bool ch_stream_nullable(const chc_type *type)
 	unsigned depth = 0;
 	while (type && chc_type_kind(type) == CHC_LOW_CARDINALITY && depth++ < 32) type = chc_type_child(type, 0);
 	return type && chc_type_kind(type) == CHC_NULLABLE;
+}
+
+/* Whether an empty cell is a value of the type, not a missing one. */
+static bool ch_stream_empty_is_value(const chc_type *type)
+{
+	unsigned depth = 0;
+	while (type && (chc_type_kind(type) == CHC_LOW_CARDINALITY || chc_type_kind(type) == CHC_NULLABLE) && depth++ < 32) type = chc_type_child(type, 0);
+	if (!type) return false;
+	if (chc_type_kind(type) == CHC_STRING || chc_type_kind(type) == CHC_FIXED_STRING) return true;
+	for (size_t i = 0; i < chc_type_enum_count(type); ++i) {
+		const char *name;
+		size_t length;
+		int64_t value;
+		chc_type_enum_at(type, i, &name, &length, &value);
+		if (!length) return true;
+	}
+	return false;
 }
 
 static int ch_stream_flush(ch_stream_batch *batch)
@@ -1218,7 +1236,9 @@ static int ch_stream_feed(ch_stream_parser *parser, const char *data, size_t len
 				parser->previous_cr = false;
 				continue;
 			}
-			if (parser->state == CH_CELL_START && zend_hash_num_elements(Z_ARRVAL(parser->row)) == 0 && parser->length == 0) continue;
+			/* A header line is never blank; only a data row can be. */
+			if (parser->state == CH_CELL_START && zend_hash_num_elements(Z_ARRVAL(parser->row)) == 0 && parser->length == 0
+				&& (!parser->keep_blank_lines || (ch_stream_header(parser->format) && !parser->header_seen))) continue;
 			if (ch_stream_cell(parser) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
 			int status = ch_stream_row(parser);
 			if (status != SUCCESS) return status;
@@ -1336,6 +1356,9 @@ CH_METHOD(insertFromStream)
 		ch_insert_checked(ch_insert_error("INSERT sample block does not match the declared column count"), query_id);
 		goto recover;
 	}
+	/* With one column, selectToStream() writes an empty string as a blank line. */
+	parser.keep_blank_lines = batch.count == 1
+		&& ch_stream_empty_is_value(chc_block_column_type(obj->insert_schema, 0));
 	batch.columns = ecalloc(batch.count, sizeof(*batch.columns));
 	for (size_t i = 0; i < batch.count; ++i) array_init(&batch.columns[i]);
 	array_init_size(&parser.row, batch.count);
