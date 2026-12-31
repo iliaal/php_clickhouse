@@ -1386,12 +1386,12 @@ static zval **ch_list_tuples(HashTable *rows, uint64_t *ends, size_t arity, size
 	tuples = safe_emalloc((size_t)total, sizeof(*tuples), 1);
 #define CH_LIST_TUPLE(value) do { \
 	HashTable *_tuple = Z_TYPE_P(value) == IS_ARRAY ? Z_ARRVAL_P(value) : NULL; \
-	if (!_tuple || !(HT_FLAGS(_tuple) & HASH_FLAG_PACKED) || zend_hash_num_elements(_tuple) != arity) goto copy; \
+	if (!_tuple || !(HT_FLAGS(_tuple) & HASH_FLAG_PACKED) || _tuple->nNumUsed != arity || zend_hash_num_elements(_tuple) != arity) goto copy; \
+	zval *first = zend_hash_index_find(_tuple, 0); \
 	for (size_t field = 0; field < arity; ++field) { \
-		zval *cell = zend_hash_index_find(_tuple, field); \
-		if (!cell || Z_ISREF_P(cell)) goto copy; \
+		if (Z_ISREF_P(ch_tuple_cell(first, field, CH_PACKED_STRIDE))) goto copy; \
 	} \
-	tuples[next++] = zend_hash_index_find(_tuple, 0); \
+	tuples[next++] = first; \
 } while (0)
 	ZEND_HASH_FOREACH_VAL(rows, row) {
 		if (!ends) { CH_LIST_TUPLE(row); continue; }

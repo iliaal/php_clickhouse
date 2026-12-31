@@ -306,8 +306,8 @@ void ch_insert_abandon(clickhouse_object *obj)
 
 /* Holds the rows as they are now. Sharing the array is enough, since a later
  * write copies it, unless a row is a PHP reference or the array is the live
- * symbol table. */
-static void ch_rows_snapshot(zval *out, zval *values)
+ * symbol table. Returns whether it copied the array. */
+static bool ch_rows_snapshot(zval *out, zval *values)
 {
 	HashTable *rows = Z_ARRVAL_P(values);
 	bool copy_rows = rows == &EG(symbol_table);
@@ -319,7 +319,7 @@ static void ch_rows_snapshot(zval *out, zval *values)
 	}
 	if (!copy_rows) {
 		ZVAL_COPY(out, values);
-		return;
+		return false;
 	}
 	array_init_size(out, zend_hash_num_elements(rows));
 	ZEND_HASH_FOREACH_VAL(rows, row) {
@@ -327,6 +327,7 @@ static void ch_rows_snapshot(zval *out, zval *values)
 		ZVAL_COPY_DEREF(&copy, row);
 		add_next_index_zval(out, &copy);
 	} ZEND_HASH_FOREACH_END();
+	return true;
 }
 
 static int ch_validate_rows(HashTable *rows, size_t count)
@@ -478,14 +479,23 @@ static int ch_build_rows_column(ch_owned_column **out, const chc_type *type, Has
 	return result;
 }
 
-static int ch_build_rows(clickhouse_object *obj, ch_insert_block *block, const chc_block *schema,
-	HashTable *rows, zend_string *const *names)
+/* Lists the rows when that saves memory: no use without a column to read from
+ * them, and beside a copy of the rows too much for a column that needs one. */
+static void ch_start_list(ch_row_list *list, HashTable *rows, bool copied, zend_string *const *names, size_t count, size_t listed)
 {
-	size_t count = chc_block_n_columns(schema);
+	if (listed && (listed == count || !copied)) ch_list_rows(list, rows, names, count);
+	else memset(list, 0, sizeof(*list));
+}
+
+static int ch_build_rows(clickhouse_object *obj, ch_insert_block *block, const chc_block *schema,
+	HashTable *rows, bool copied, zend_string *const *names)
+{
+	size_t count = chc_block_n_columns(schema), listed = 0;
 	ch_row_list list;
 	int result = SUCCESS;
 	ch_insert_block_init(block, count);
-	ch_list_rows(&list, rows, names, count);
+	for (size_t i = 0; i < count; ++i) listed += ch_listed_type(chc_block_column_type(schema, i));
+	ch_start_list(&list, rows, copied, names, count, listed);
 	for (size_t i = 0; i < count; ++i) {
 		size_t name_len;
 		const char *name = chc_block_column_name(schema, i, &name_len);
@@ -576,7 +586,8 @@ static int ch_external_build(ch_external_table *view, ch_external_owned *owned, 
 	zval columns_hold, rows_hold;
 	ch_row_list list = {0};
 	zend_string *key;
-	size_t index = 0;
+	size_t index = 0, listed = 0;
+	bool copied;
 	int result = CH_TYPE_LOCAL_ERROR;
 	ZVAL_UNDEF(&columns_hold);
 	ZVAL_UNDEF(&rows_hold);
@@ -594,7 +605,7 @@ static int ch_external_build(ch_external_table *view, ch_external_owned *owned, 
 	if (ch_validate_identifier(Z_STRVAL_P(name), Z_STRLEN_P(name), "external table name", false) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
 	view->name = zend_string_copy(Z_STR_P(name));
 	ZVAL_COPY_DEREF(&columns_hold, columns);
-	ch_rows_snapshot(&rows_hold, rows);
+	copied = ch_rows_snapshot(&rows_hold, rows);
 	owned->count = zend_hash_num_elements(Z_ARRVAL(columns_hold));
 	if (!owned->count) {
 		zend_throw_exception_ex(clickhouse_exception_ce, 0, "external table '%s' has no columns", ZSTR_VAL(view->name));
@@ -651,7 +662,8 @@ static int ch_external_build(ch_external_table *view, ch_external_owned *owned, 
 	}
 	ch_insert_block_init(&owned->block, owned->count);
 	view->block = &owned->block.builder;
-	ch_list_rows(&list, Z_ARRVAL(rows_hold), owned->names, owned->count);
+	for (size_t i = 0; i < owned->count; ++i) listed += ch_listed_type(owned->types[i]);
+	ch_start_list(&list, Z_ARRVAL(rows_hold), copied, owned->names, owned->count, listed);
 	for (size_t i = 0; i < owned->count; ++i) {
 		int status = ch_build_rows_column(&owned->block.owned[i], owned->types[i], Z_ARRVAL(rows_hold), &list, i, owned->names, owned->count);
 		if (status != SUCCESS) {
@@ -706,7 +718,7 @@ static int ch_do_insert(zval *this_obj, zend_string *table, zval *columns,
 	zend_string **names = NULL;
 	zval rows;
 	size_t count = zend_hash_num_elements(Z_ARRVAL_P(columns));
-	bool sent = false;
+	bool sent = false, copied;
 	int result = FAILURE;
 	ZVAL_UNDEF(&rows);
 	if (ch_insert_guard(obj, query_id) != SUCCESS) return FAILURE;
@@ -715,7 +727,7 @@ static int ch_do_insert(zval *this_obj, zend_string *table, zval *columns,
 		ch_insert_checked(ch_insert_error("The insert operation is now in progress"), query_id);
 		goto cleanup;
 	}
-	ch_rows_snapshot(&rows, values);
+	copied = ch_rows_snapshot(&rows, values);
 	if (ch_insert_checked(ch_names_copy(&names, Z_ARRVAL_P(columns), "The columns array must be a list of column-name strings"), query_id) != SUCCESS) goto cleanup;
 	if (ch_insert_checked(ch_validate_rows(Z_ARRVAL(rows), count), query_id) != SUCCESS) goto cleanup;
 	if (ch_insert_checked(ch_insert_sql(obj, &sql, table, columns), query_id) != SUCCESS) goto cleanup;
@@ -728,7 +740,7 @@ static int ch_do_insert(zval *this_obj, zend_string *table, zval *columns,
 		ch_insert_checked(ch_insert_error("INSERT sample block does not match the declared column count"), query_id);
 		goto recover;
 	}
-	if (ch_insert_checked(ch_build_rows(obj, &block, obj->insert_schema, Z_ARRVAL(rows), names), query_id) != SUCCESS) goto recover;
+	if (ch_insert_checked(ch_build_rows(obj, &block, obj->insert_schema, Z_ARRVAL(rows), copied, names), query_id) != SUCCESS) goto recover;
 	sent = true;
 	if (ch_insert_send(obj, &block.builder) != SUCCESS) goto recover;
 	ch_insert_block_clear(&block);
@@ -809,7 +821,7 @@ CH_METHOD(write)
 	clickhouse_object *obj;
 	zend_string *sql = NULL, *query_id = NULL;
 	size_t count;
-	bool sent = false;
+	bool sent = false, copied;
 	int result = FAILURE;
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_ARRAY(values)
@@ -826,7 +838,7 @@ CH_METHOD(write)
 	}
 	sql = zend_string_copy(obj->insert_sql);
 	query_id = zend_string_copy(obj->insert_query_id);
-	ch_rows_snapshot(&rows, values);
+	copied = ch_rows_snapshot(&rows, values);
 	if (!zend_hash_num_elements(Z_ARRVAL(rows))) {
 		result = SUCCESS;
 		goto cleanup;
@@ -837,7 +849,7 @@ CH_METHOD(write)
 		goto recover;
 	}
 	if (ch_insert_checked(ch_validate_rows(Z_ARRVAL(rows), count), query_id) != SUCCESS) goto recover;
-	if (ch_insert_checked(ch_build_rows(obj, &block, obj->insert_schema, Z_ARRVAL(rows), NULL), query_id) != SUCCESS) goto recover;
+	if (ch_insert_checked(ch_build_rows(obj, &block, obj->insert_schema, Z_ARRVAL(rows), copied, NULL), query_id) != SUCCESS) goto recover;
 	sent = true;
 	if (ch_insert_send(obj, &block.builder) != SUCCESS) goto recover;
 	result = SUCCESS;
