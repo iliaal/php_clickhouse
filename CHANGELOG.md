@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.` as the decimal point under any `LC_NUMERIC` locale. A comma-decimal
   locale made inserts reject `"1.5"` and accept `"1,5"`. Values in the
   subnormal range, such as `"4.9e-324"`, are now accepted.
+- Inserting empty maps into a `Map` column whose values can only be written as
+  ordered pairs, such as `Map(String, Array(String))`, no longer throws
+  "Unsupported Map value type" when the maps of a batch or of one nested array
+  are all empty. A batch that holds no map at all, only empty `Array(Map)`
+  values, is still refused.
 
 ### Performance
 

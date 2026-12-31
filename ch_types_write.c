@@ -1660,10 +1660,12 @@ static int ch_build_map(ch_owned_column *column, const chc_type *type, unsigned 
 			zend_hash_move_forward_ex(Z_ARRVAL(column->values), &position);
 		}
 		if (saw_pairs && saw_assoc) return ch_write_error("Map rows must consistently use associative arrays or ordered key/value pairs");
-		if (!saw_pairs) {
+		/* Empty maps have no keys or values to convert. A batch holding no map
+		 * at all still gets the type check. */
+		if (saw_assoc || !column->column.n_rows) {
 			CH_WRITE_TRY(ch_map_associative_check(type));
 			any_assoc = true;
-		} else any_pairs = true;
+		} else if (saw_pairs) any_pairs = true;
 		memset(column->map_shapes + begin, saw_pairs, end - begin);
 	}
 	row_index = 0;
