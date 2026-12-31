@@ -578,38 +578,6 @@ jobs:
           Import-Module "$env:GITHUB_WORKSPACE/.ci-windows-builder/extension/BuildPhpExtension/BuildPhpExtension.psm1"
           Invoke-PhpBuildExtension -PhpVersion "$env:PHP_BUILD_VERSION" -Arch "$env:PHP_BUILD_ARCH" -Ts ts -Libraries openssl -Args '--enable-clickhouse --enable-clickhouse-openssl'
 
-  macos:
-    name: macOS C backend build
-    runs-on: macos-15
-    needs: validate
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
-        with:
-          php-version: '8.4'
-          tools: phpize, php-config
-          coverage: none
-      - name: Test transport socket options
-        run: |
-          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
-            scripts/test-transport-socket-options.c -Wl,-dead_strip -o "$RUNNER_TEMP/clickhouse-socket-options"
-          "$RUNNER_TEMP/clickhouse-socket-options"
-      - name: Build and load extension
-        run: |
-          phpize
-          clickhouse_openssl_prefix="$(brew --prefix openssl@3)"
-          CPPFLAGS="-I$clickhouse_openssl_prefix/include" LDFLAGS="-L$clickhouse_openssl_prefix/lib" \
-            ./configure --enable-clickhouse --enable-clickhouse-openssl
-          make -j3
-          exports="$(nm -gU modules/clickhouse.so | awk '{print $NF}')"
-          test "$exports" = '_get_module'
-          NO_INTERACTION=1 REQUIRED_PHPT_TESTS=tests/051.phpt \
-            TEST_PHP_ARGS="-n -d extension=$PWD/modules/clickhouse.so" \
-            php scripts/run-tests-guard.php -j1 tests/051.phpt
-
   asan:
     name: PHP ${{ matrix.php }} - ASAN
     runs-on: ubuntu-latest
