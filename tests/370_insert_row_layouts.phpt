@@ -98,6 +98,9 @@ attempt370($client, $two, [['a' => 1, 'b' => 2], ['a' => 1, 'z' => 2]]);
 attempt370($client, $two, [['a' => 1, 'z' => 2], ['a' => 1, 'z' => 2]]);
 attempt370($client, $two, [['a' => 1], ['a' => 1]]);
 attempt370($client, $two, [[1, 2], [3]]);
+$short = [1, 2];
+unset($short[0]);
+attempt370($client, $two, [[1, 2], $short]);
 
 echo "-- write() and insertAssoc()\n";
 table370($client, $two);
@@ -175,6 +178,7 @@ named, then a list: copied
 [1,2] [1,2]
 [1,2] [3,7]
 [1,2] [3,7]
+The number of parameters inserted per line is inconsistent
 The number of parameters inserted per line is inconsistent
 The number of parameters inserted per line is inconsistent
 The number of parameters inserted per line is inconsistent
