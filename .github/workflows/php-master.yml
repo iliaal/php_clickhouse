@@ -59,6 +59,11 @@ jobs:
       - name: Install OpenSSL dev (TLS build path)
         run: sudo apt-get update -qq && sudo apt-get install -y libssl-dev
 
+      # 064, 070 and 368 switch LC_NUMERIC to a comma decimal point, and skip
+      # themselves where the locale is missing.
+      - name: Generate the de_DE.UTF-8 locale
+        run: sudo locale-gen de_DE.UTF-8
+
       - name: Build extension (no TLS)
         run: |
           phpize
@@ -121,7 +126,7 @@ jobs:
           read -ra extra_skips <<< "$version_skips $oom_skips"
           scripts/assert-phpt-summary.sh "$RUNNER_TEMP/phpt.out" \
             "${extra_skips[@]}" \
-            tests/027.phpt tests/064.phpt tests/070.phpt tests/188.phpt \
+            tests/027.phpt tests/188.phpt \
             tests/207_reentrant_ssl_ca_files.phpt \
             tests/209_windows_x86_config_bounds.phpt \
             tests/216_ssl_ca_files_invalid_type.phpt \
