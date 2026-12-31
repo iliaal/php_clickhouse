@@ -17,6 +17,7 @@
 */
 
 #include <assert.h>
+#include <string.h>
 
 #include "ch_wide.h"
 
@@ -41,23 +42,46 @@ int ch_u128_parse(const char *text, size_t length, ch_uint128 *result)
 	return 0;
 }
 
+/* Divides by 10^9 and returns the remainder. A remainder stays below 2^30, so
+ * each step fits in 64 bits. */
+static uint32_t ch_u128_div_billion(ch_uint128 *value)
+{
+	const uint64_t limbs[4] = {
+		value->hi >> 32, value->hi & UINT32_MAX, value->lo >> 32, value->lo & UINT32_MAX
+	};
+	uint64_t quotient[4];
+	uint64_t remainder = 0;
+
+	for (size_t i = 0; i < 4; ++i) {
+		uint64_t dividend = remainder << 32 | limbs[i];
+		quotient[i] = dividend / 1000000000;
+		remainder = dividend % 1000000000;
+	}
+	value->hi = quotient[0] << 32 | quotient[1];
+	value->lo = quotient[2] << 32 | quotient[3];
+	return (uint32_t)remainder;
+}
+
 size_t ch_u128_format(ch_uint128 value, char out[40])
 {
 	char digits[40];
-	size_t length = 0;
+	size_t at = sizeof(digits);
 
 	assert(out != NULL);
 	while (value.hi != 0) {
-		digits[length++] = (char)('0' + ch_u128_div10(&value));
+		uint32_t chunk = ch_u128_div_billion(&value);
+		/* More digits follow on the left, so keep the chunk's leading zeros. */
+		for (size_t i = 0; i < 9; ++i) {
+			digits[--at] = (char)('0' + chunk % 10);
+			chunk /= 10;
+		}
 	}
 	do {
-		digits[length++] = (char)('0' + value.lo % 10);
+		digits[--at] = (char)('0' + value.lo % 10);
 		value.lo /= 10;
 	} while (value.lo != 0);
-	for (size_t i = 0; i < length; ++i) {
-		out[i] = digits[length - i - 1];
-	}
-	return length;
+	memcpy(out, digits + at, sizeof(digits) - at);
+	return sizeof(digits) - at;
 }
 
 ch_uint128 ch_u128_negate(ch_uint128 value)
@@ -85,26 +109,6 @@ ch_uint128 ch_u128_from_u64(uint64_t value)
 	ch_uint128 result = {value, 0};
 
 	return result;
-}
-
-unsigned ch_u128_div10(ch_uint128 *value)
-{
-	uint32_t limbs[4];
-	uint64_t remainder = 0;
-
-	assert(value != NULL);
-	limbs[0] = (uint32_t)value->lo;
-	limbs[1] = (uint32_t)(value->lo >> 32);
-	limbs[2] = (uint32_t)value->hi;
-	limbs[3] = (uint32_t)(value->hi >> 32);
-	for (size_t i = 4; i != 0; --i) {
-		uint64_t dividend = (remainder << 32) | limbs[i - 1];
-		limbs[i - 1] = (uint32_t)(dividend / 10);
-		remainder = dividend % 10;
-	}
-	value->lo = (uint64_t)limbs[0] | ((uint64_t)limbs[1] << 32);
-	value->hi = (uint64_t)limbs[2] | ((uint64_t)limbs[3] << 32);
-	return (unsigned)remainder;
 }
 
 void ch_u128_load_le(ch_uint128 *value, const unsigned char bytes[16])
