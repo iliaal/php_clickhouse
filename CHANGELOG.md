@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `insertFromStream()` refuses that text for a `Decimal` column with a smaller
   scale. Values from `1e14` to below `1e17` are now written without an
   exponent.
+- `selectToStream()` writes a false `Bool` as `0`. It wrote an empty cell,
+  which read back as a missing value.
 
 ### Performance
 

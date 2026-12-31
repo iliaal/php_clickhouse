@@ -999,6 +999,8 @@ static int ch_stream_append_cell(smart_str *buffer, zval *cell, ch_stream_format
 		smart_str_appends(buffer, number);
 		return SUCCESS;
 	}
+	/* PHP casts false to an empty string, which reads back as a missing value. */
+	if (Z_TYPE_P(cell) == IS_FALSE) { smart_str_appendc(buffer, '0'); return SUCCESS; }
 	text = zval_get_string(cell);
 	if (EG(exception)) { if (text) zend_string_release(text); return FAILURE; }
 	if (ch_stream_csv(format)) ch_csv_escape(buffer, ZSTR_VAL(text), ZSTR_LEN(text));
