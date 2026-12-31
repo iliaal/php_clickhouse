@@ -47,6 +47,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `selectStream()` and `selectStreamCallback()` rows of a block share their column names, and `selectStream()` rows also share
   repeated `LowCardinality` and `Enum` strings, as `select()` rows do. 100,000 rows of eight columns: `foreach` 43.5 -> 31.0 ms,
   callback 52.7 -> 40.8 ms, `iterator_to_array()` 85.0 -> 43.7 MB (median of 45, PHP 8.3.6, Linux x86-64 Xeon @ 2.10GHz).
+- `selectToStream()` CSV and CSVWithNames fields and column headings of
+  at least 64 bytes scan for CSV special bytes and copy runs in bulk;
+  a quoted run shorter than eight bytes returns to the byte-wise loop
+  for the remainder. Exporting the ID, notes and amount from 8,192
+  generated shipment records with quoted handling instructions and
+  newlines sixteen times used 28.0% less client CPU (median paired
+  reduction over eleven alternating process pairs, PHP 8.4.28,
+  ClickHouse 26.6.2.81, compression off, AMD EPYC 9V74 Linux x86-64).
+  Short, quote-dense, numeric and TSV controls had noisy timings; output
+  is unchanged.
 - Nonempty `Array(UInt16)` and `Array(Int16)` reads with contiguous
   two-byte elements and available nesting depth convert directly to PHP
   integers, retaining per-element memory-limit checks and the ordinary
