@@ -15,25 +15,25 @@ require __DIR__ . '/_clickhouse.inc';
 $client = new ClickHouse(clickhouse_test_config());
 $client->setDatabase('default');
 
-class Later370 {
+class Later371 {
     private $act;
     function __construct(callable $act) { $this->act = $act; }
     function __toString(): string { ($this->act)(); return 'object'; }
 }
 
-function table370($client, array $columns): void {
-    $client->execute('DROP TABLE IF EXISTS test_370');
+function table371($client, array $columns): void {
+    $client->execute('DROP TABLE IF EXISTS test_371');
     foreach ($columns as $name => $type) $definitions[] = "$name $type";
-    $client->execute('CREATE TABLE test_370 (' . implode(', ', $definitions) . ') ENGINE = Memory');
+    $client->execute('CREATE TABLE test_371 (' . implode(', ', $definitions) . ') ENGINE = Memory');
 }
 /* Inserts the rows both as an INSERT block and as an external table. */
-function attempt370($client, array $columns, array $rows): void {
-    table370($client, $columns);
+function attempt371($client, array $columns, array $rows): void {
+    table371($client, $columns);
     foreach (['insert', 'external'] as $way) {
         try {
             if ($way === 'insert') {
-                $client->insert('test_370', array_keys($columns), $rows);
-                $result = $client->select('SELECT * FROM test_370');
+                $client->insert('test_371', array_keys($columns), $rows);
+                $result = $client->select('SELECT * FROM test_371');
             } else {
                 $result = $client->selectWithExternalData('SELECT * FROM e', [['name' => 'e', 'columns' => $columns, 'rows' => $rows]]);
             }
@@ -57,60 +57,60 @@ $held = [
     'named, then a list' => array_fill(0, 200000, ['n' => 1]),
 ];
 $held['named, then a list'][199999] = [1];
-table370($client, ['n' => 'UInt8']);
+table371($client, ['n' => 'UInt8']);
 foreach ($held as $layout => $rows) {
     $before = memory_get_usage();
-    $client->insert('test_370', ['n'], $rows);
+    $client->insert('test_371', ['n'], $rows);
     $grown[$layout] = memory_get_peak_usage() - $before;
 }
 $copied = array_pop($grown) > 3000000 || getenv('USE_ZEND_ALLOC') === '0';
 foreach ($grown as $layout => $bytes) echo "$layout: ", $bytes < 3000000 ? 'no copy' : "grew by $bytes bytes", "\n";
 echo 'named, then a list: ', $copied ? 'copied' : 'no copy', "\n";
-echo $client->select('SELECT sum(n) FROM test_370', [], ClickHouse::FETCH_ONE), "\n";
+echo $client->select('SELECT sum(n) FROM test_371', [], ClickHouse::FETCH_ONE), "\n";
 unset($held, $rows);
 
 echo "-- layouts\n";
 $types = ['a' => 'Int32', 'b' => 'Nullable(String)', 'c' => 'LowCardinality(String)', 'd' => 'Array(Int8)'];
-attempt370($client, $types, [[1, 'x', 'l', [1]], [2, null, 'm', []]]);
-attempt370($client, $types, [['a' => 1, 'b' => 'x', 'c' => 'l', 'd' => [1]], ['a' => 2, 'b' => null, 'c' => 'm', 'd' => []]]);
-attempt370($client, $types, [['d' => [1], 'c' => 'l', 'a' => 1, 'b' => 'x'], ['d' => [], 'c' => 'm', 'a' => 2, 'b' => null]]);
-attempt370($client, $types, [['a' => 1, 'b' => 'x', 'c' => 'l', 'd' => [1]], ['c' => 'm', 'b' => null, 'a' => 2, 'd' => []]]);
-attempt370($client, $types, [['a' => 1, 'b' => 'x', 'c' => 'l', 'd' => [1]], [2, null, 'm', []]]);
-attempt370($client, $types, [[1, 'x', 'l', [1]], ['a' => 2, 'b' => null, 'c' => 'm', 'd' => []]]);
-attempt370($client, $types, json_decode('[{"a":1,"b":"x","c":"l","d":[1]},{"a":2,"b":null,"c":"m","d":[]}]', true));
+attempt371($client, $types, [[1, 'x', 'l', [1]], [2, null, 'm', []]]);
+attempt371($client, $types, [['a' => 1, 'b' => 'x', 'c' => 'l', 'd' => [1]], ['a' => 2, 'b' => null, 'c' => 'm', 'd' => []]]);
+attempt371($client, $types, [['d' => [1], 'c' => 'l', 'a' => 1, 'b' => 'x'], ['d' => [], 'c' => 'm', 'a' => 2, 'b' => null]]);
+attempt371($client, $types, [['a' => 1, 'b' => 'x', 'c' => 'l', 'd' => [1]], ['c' => 'm', 'b' => null, 'a' => 2, 'd' => []]]);
+attempt371($client, $types, [['a' => 1, 'b' => 'x', 'c' => 'l', 'd' => [1]], [2, null, 'm', []]]);
+attempt371($client, $types, [[1, 'x', 'l', [1]], ['a' => 2, 'b' => null, 'c' => 'm', 'd' => []]]);
+attempt371($client, $types, json_decode('[{"a":1,"b":"x","c":"l","d":[1]},{"a":2,"b":null,"c":"m","d":[]}]', true));
 
 echo "-- holes and integer keys\n";
 $two = ['a' => 'Int32', 'b' => 'Int32'];
 $again = ['a' => 1, 'b' => 2];
 unset($again['a']);
 $again['a'] = 3;
-attempt370($client, $two, [['a' => 1, 'b' => 2], $again]);
-attempt370($client, $two, [$again, ['b' => 5, 'a' => 4]]);
+attempt371($client, $two, [['a' => 1, 'b' => 2], $again]);
+attempt371($client, $two, [$again, ['b' => 5, 'a' => 4]]);
 $short = ['z' => 0, 'a' => 1, 'b' => 2];
 unset($short['z']);
-attempt370($client, $two, [$short, $short]);
-attempt370($client, $two, [['a' => 1, 'b' => 2], [1 => 7, 'a' => 3]]);
-attempt370($client, $two, [['a' => 1, 'b' => 2], ['a' => 3, 1 => 7]]);
+attempt371($client, $two, [$short, $short]);
+attempt371($client, $two, [['a' => 1, 'b' => 2], [1 => 7, 'a' => 3]]);
+attempt371($client, $two, [['a' => 1, 'b' => 2], ['a' => 3, 1 => 7]]);
 $short = ['a' => 1, 'b' => 2];
 unset($short['a']);
-attempt370($client, $two, [['a' => 1, 'b' => 2], $short]);
-attempt370($client, $two, [['a' => 1, 'b' => 2], ['a' => 1, 'z' => 2]]);
-attempt370($client, $two, [['a' => 1, 'z' => 2], ['a' => 1, 'z' => 2]]);
-attempt370($client, $two, [['a' => 1], ['a' => 1]]);
-attempt370($client, $two, [[1, 2], [3]]);
+attempt371($client, $two, [['a' => 1, 'b' => 2], $short]);
+attempt371($client, $two, [['a' => 1, 'b' => 2], ['a' => 1, 'z' => 2]]);
+attempt371($client, $two, [['a' => 1, 'z' => 2], ['a' => 1, 'z' => 2]]);
+attempt371($client, $two, [['a' => 1], ['a' => 1]]);
+attempt371($client, $two, [[1, 2], [3]]);
 $short = [1, 2];
 unset($short[0]);
-attempt370($client, $two, [[1, 2], $short]);
+attempt371($client, $two, [[1, 2], $short]);
 
 echo "-- write() and insertAssoc()\n";
-table370($client, $two);
-$client->insertAssoc('test_370', [['b' => 2, 'a' => 1], ['b' => 4, 'a' => 3], ['a' => 5, 'b' => 6]]);
-$client->writeStart('test_370', ['b', 'a']);
+table371($client, $two);
+$client->insertAssoc('test_371', [['b' => 2, 'a' => 1], ['b' => 4, 'a' => 3], ['a' => 5, 'b' => 6]]);
+$client->writeStart('test_371', ['b', 'a']);
 $client->write([[8, 7], [10, 9]]);
 $client->write([]);
 $client->writeEnd();
-echo json_encode($client->select('SELECT a, b FROM test_370 ORDER BY a', [], ClickHouse::FETCH_KEY_PAIR)), "\n";
-$client->writeStart('test_370', ['a', 'b']);
+echo json_encode($client->select('SELECT a, b FROM test_371 ORDER BY a', [], ClickHouse::FETCH_KEY_PAIR)), "\n";
+$client->writeStart('test_371', ['a', 'b']);
 try {
     $client->write([['a' => 1, 'b' => 2]]);
 } catch (ClickHouseException $e) {
@@ -123,7 +123,7 @@ foreach (['list', 'named', 'reference to a row'] as $layout) {
     foreach (['insert', 'external'] as $way) {
         $later = 'before';
         $rows = [];
-        $change = new Later370(function () use (&$rows, &$later) {
+        $change = new Later371(function () use (&$rows, &$later) {
             $rows[1] = ['changed', 'changed'];
             foreach ($rows[0] as $key => $_) $rows[0][$key] = 'changed';
             $rows[0]['more'] = range(1, 100);
@@ -132,9 +132,9 @@ foreach (['list', 'named', 'reference to a row'] as $layout) {
         $rows = [['s' => $change, 't' => 'x'], ['s' => 'y', 't' => 'z']];
         if ($layout === 'list') $rows = array_map('array_values', $rows);
         if ($layout === 'reference to a row') $row = &$rows[1];
-        table370($client, $columns);
-        if ($way === 'insert') $client->insert('test_370', ['s', 't'], $rows);
-        $result = $way === 'insert' ? $client->select('SELECT * FROM test_370')
+        table371($client, $columns);
+        if ($way === 'insert') $client->insert('test_371', ['s', 't'], $rows);
+        $result = $way === 'insert' ? $client->select('SELECT * FROM test_371')
             : $client->selectWithExternalData('SELECT * FROM e', [['name' => 'e', 'columns' => $columns, 'rows' => $rows]]);
         echo "$layout, $way: ", json_encode($result), " $later\n";
         unset($row);
@@ -143,19 +143,19 @@ foreach (['list', 'named', 'reference to a row'] as $layout) {
 /* A cell that is a reference is read when its column starts. */
 foreach (['named', 'list'] as $layout) {
     $later = 'before';
-    $change = new Later370(function () use (&$later) { $later = 'after'; });
+    $change = new Later371(function () use (&$later) { $later = 'after'; });
     $rows = [['s' => $change, 't' => 'x'], ['s' => &$later, 't' => &$later]];
     if ($layout === 'list') $rows = [[$change, 'x'], [&$later, &$later]];
-    table370($client, $columns);
-    $client->insert('test_370', ['s', 't'], $rows);
-    echo "reference to a cell, $layout: ", json_encode($client->select('SELECT * FROM test_370')), "\n";
+    table371($client, $columns);
+    $client->insert('test_371', ['s', 't'], $rows);
+    echo "reference to a cell, $layout: ", json_encode($client->select('SELECT * FROM test_371')), "\n";
     unset($later);
 }
 
 echo "-- the first column's error comes first\n";
-attempt370($client, $two, [['a' => 1, 'b' => 'bad'], ['a' => 'worse', 'b' => 2]]);
-attempt370($client, $two, [['a' => 'bad', 'b' => 1], ['a' => 2]]);
-$client->execute('DROP TABLE test_370');
+attempt371($client, $two, [['a' => 1, 'b' => 'bad'], ['a' => 'worse', 'b' => 2]]);
+attempt371($client, $two, [['a' => 'bad', 'b' => 1], ['a' => 2]]);
+$client->execute('DROP TABLE test_371');
 ?>
 --EXPECT--
 -- memory
