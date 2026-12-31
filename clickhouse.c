@@ -1129,7 +1129,10 @@ CH_METHOD(resetConnection)
 	if (ch_operation_begin(obj, true) == FAILURE) return;
 	ch_insert_clear(obj);
 	status = ch_backend_reset(obj->backend, &server_error, &error);
-	if (status != CHC_OK) ch_throw_error(status, &error, server_error, NULL);
+	if (status != CHC_OK) {
+		ch_operation_needs_recovery(obj);
+		ch_throw_error(status, &error, server_error, NULL);
+	}
 	if (server_error) chc_exception_free(server_error, &ch_php_allocator);
 	ch_operation_end(obj);
 	if (!EG(exception)) RETVAL_TRUE;

@@ -1127,6 +1127,6 @@ native_failed:
 	ch_throw_error(status, &error, NULL, query->query_id);
 failed:
 	obj->stats.elapsed_ms = (double)(ch_monotonic_ns() - started) / 1000000.0;
-	if (reset) ch_reset_after_error(obj);
+	if (reset && ch_reset_after_error(obj) != SUCCESS) ch_operation_needs_recovery(obj);
 	return FAILURE;
 }

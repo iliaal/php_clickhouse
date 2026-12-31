@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exponent.
 - `selectToStream()` writes a false `Bool` as `0`. It wrote an empty cell,
   which read back as a missing value.
+- After a failed `select()`, `execute()` or `resetConnection()` whose
+  reconnect also failed, `insert()`, `writeStart()` and `insertFromStream()`
+  reconnect. With `ping_before_query` off they threw "connection is closed"
+  after the server was back, until another kind of query reconnected.
 
 ### Performance
 
