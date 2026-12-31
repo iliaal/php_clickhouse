@@ -514,7 +514,10 @@ jobs:
           # every toolset we ship: PHP 8.3 uses VS2019 (vs16), 8.4/8.5 use
           # VS2022 (vs17), and 8.6 uses VS2026 (vs18). Building only 8.4 let a
           # vs17-only construct ship 0.8.6 without Windows binaries.
-          php-version-list: '8.3, 8.4, 8.5, 8.6'
+          # Pull requests build one PHP version per Visual Studio toolset, x64 only.
+          # A push to master builds everything a release ships.
+          php-version-list: ${{ github.event_name == 'pull_request' && '8.3, 8.4, 8.6' || '8.3, 8.4, 8.5, 8.6' }}
+          arch-list: ${{ github.event_name == 'pull_request' && 'x64' || 'x64, x86' }}
 
   windows:
     name: Windows ${{ matrix.php-version }} ${{ matrix.ts }} ${{ matrix.arch }}
