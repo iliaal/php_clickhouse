@@ -2009,8 +2009,10 @@ int ch_build_column(ch_owned_column **out, const chc_type *type, HashTable *valu
 	return ch_fill_column(*out, (*out)->owned_type, values, 0, false, NULL);
 }
 
-/* Finds the cell of each column in rows that hold one value per column under
- * its name, all in the first row's order. The names are distinct. */
+/* Finds the cell of each column in rows that all have the first row's string
+ * keys, in its order. A name given twice leaves room for a key that names no
+ * column. Rows with an integer key are left to ch_extract_row_cell(), where it
+ * can be a column's position, which goes before the column's name. */
 static bool ch_list_named_rows(ch_row_list *list, HashTable *rows, zend_string *const *names, size_t count)
 {
 	const Bucket *first = NULL;
@@ -2027,7 +2029,7 @@ static bool ch_list_named_rows(ch_row_list *list, HashTable *rows, zend_string *
 			first = table->arData;
 			for (size_t i = 0; i < count; ++i) {
 				zval *cell = zend_hash_find(table, names[i]);
-				if (!cell) goto other;
+				if (!cell || !first[i].key) goto other;
 				list->fields[i] = (size_t)((Bucket *)cell - first);
 			}
 		}

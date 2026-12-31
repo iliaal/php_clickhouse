@@ -70,9 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Inserts also convert those types without a copy in `Tuple`, `Array(Tuple)` and `[key, value]` pair `Map` rows. `insert()` of 20,000
   rows of 10 `Tuple(String, Float64)`: 47.3 -> 18.0 ms, 17.2 -> 6.7 MB extra, but 39.5 -> 47.6 ms if only the last tuple has its keys
   out of order (median of 9 process pairs, PHP 8.3.6, ClickHouse 26.6.2.81, compression off, Linux x86-64 Xeon @ 2.10GHz).
-- `insert()`, `insertAssoc()` and `write()` convert those types straight from the rows if all have one layout and no PHP references.
-  20,000 rows of 8 mixed columns: `insert()` 8.2 -> 6.2 ms, `insertAssoc()` 10.7 -> 7.1 ms, 3.1 -> 2.2 MB extra; 50,000 `DateTime`
-  strings 5.6 -> 4.2 ms (median of 9 process pairs, PHP 8.3.6, ClickHouse 26.6.2.81, compression off, Linux x86-64 Xeon @ 2.10GHz).
+- `insert()`, `insertAssoc()` and `write()` convert those types straight from the rows if all are lists or have the same string keys in
+  one order, without PHP references. 20,000 rows of 8 columns: `insert()` 8.2 -> 6.2 ms, `insertAssoc()` 10.7 -> 7.1, 3.1 -> 2.2 MB extra;
+  50,000 `DateTime` strings 5.6 -> 4.2 ms (median of 9 pairs, PHP 8.3.6, ClickHouse 26.6.2.81, no compression, x86-64 Xeon @ 2.10GHz).
 
 - Nonempty `Array(Float32)` and `Array(Float64)` reads with contiguous
   fixed-width elements and available nesting depth convert directly to PHP
