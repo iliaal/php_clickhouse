@@ -18,6 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Formatted `Time` and `Time64` reads with fewer than 1,000 whole hours
+  write the hour, minute and second digits directly. Selecting three formatted
+  time columns from 16,384 synthetic shipment rows 72 times used 951.180 ->
+  543.839 ms of client CPU (42.8% less by ratio of medians); mixed rows used
+  775.155 -> 553.842 ms (28.6% less). Medians of nine alternating process
+  pairs, PHP 8.4.28, ClickHouse 26.6.2.81, compression off, AMD EPYC 9V74
+  Linux x86-64. Wider wire values keep the existing formatter; signs,
+  fractional digits, raw reads and returned values are unchanged.
+
 - Non-binary `FixedString` reads skip trailing zero padding in whole words,
   including nested values and uncached dictionary strings. Selecting the ID
   and padded 256-byte shipment code from a materialized 16,384-row table

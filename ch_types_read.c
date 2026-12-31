@@ -278,10 +278,27 @@ static int ch_read_temporal(zval *out, const chc_type *type, const unsigned char
 		uint64_t magnitude = raw < 0 ? UINT64_C(0) - (uint64_t)raw : (uint64_t)raw;
 		uint64_t whole = magnitude / (uint64_t)scale;
 		fraction = magnitude % (uint64_t)scale;
-		int written = snprintf(buffer, sizeof(buffer), "%s%02" PRIu64 ":%02" PRIu64 ":%02" PRIu64,
-			raw < 0 ? "-" : "", whole / 3600, (whole / 60) % 60, whole % 60);
-		if (written < 0 || (size_t)written >= sizeof(buffer)) return ch_read_error("time formatting failed");
-		length = (size_t)written;
+		uint64_t hours = whole / 3600;
+		/* Normal Time/Time64 hours fit in two or three digits. The wire
+		 * reader also accepts wider values, so retain printf for those. */
+		if (hours < 1000) {
+			length = 0;
+			if (raw < 0) buffer[length++] = '-';
+			if (hours >= 100) buffer[length++] = (char)('0' + hours / 100);
+			ch_format_two_digits(buffer + length, (unsigned)(hours % 100));
+			length += 2;
+			buffer[length++] = ':';
+			ch_format_two_digits(buffer + length, (unsigned)((whole / 60) % 60));
+			length += 2;
+			buffer[length++] = ':';
+			ch_format_two_digits(buffer + length, (unsigned)(whole % 60));
+			length += 2;
+		} else {
+			int written = snprintf(buffer, sizeof(buffer), "%s%02" PRIu64 ":%02" PRIu64 ":%02" PRIu64,
+				raw < 0 ? "-" : "", hours, (whole / 60) % 60, whole % 60);
+			if (written < 0 || (size_t)written >= sizeof(buffer)) return ch_read_error("time formatting failed");
+			length = (size_t)written;
+		}
 	}
 	if (precision) {
 		size_t digits = (size_t)precision;
