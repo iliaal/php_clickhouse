@@ -61,8 +61,22 @@ int ch_read_planned(zval *out, const ch_read_plan *plan, size_t row);
 
 /* The returned tree owns data and its normalized outgoing type. Returns SUCCESS,
  * CH_TYPE_LOCAL_ERROR, FAILURE for Stringable, or CH_TYPE_JSON_CALLBACK_ERROR. */
-int ch_build_column(ch_owned_column **out, const chc_type *type,
-                    HashTable *values, unsigned depth, bool allow_null);
+int ch_build_column(ch_owned_column **out, const chc_type *type, HashTable *values);
+
+/* Where the cells of insert rows are, when every row has the same layout. The
+ * caller holds the rows, so that a cell's __toString() cannot change them. */
+typedef struct {
+	zval **cells;
+	size_t *fields;
+	size_t stride;
+} ch_row_list;
+
+/* False, with nothing to free, when some row needs ch_extract_row_cell(). */
+bool ch_list_rows(ch_row_list *list, HashTable *rows, zend_string *const *names, size_t count);
+void ch_row_list_free(ch_row_list *list);
+/* Whether ch_build_listed_column() takes the type; the result is as ch_build_column()'s. */
+bool ch_listed_type(const chc_type *type);
+int ch_build_listed_column(ch_owned_column **out, const chc_type *type, const ch_row_list *list, size_t rows, size_t index);
 const chc_column *ch_owned_column_data(const ch_owned_column *column);
 const chc_type *ch_owned_column_type(const ch_owned_column *column);
 void ch_owned_column_free(ch_owned_column *column);
