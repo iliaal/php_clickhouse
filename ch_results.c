@@ -950,14 +950,23 @@ static inline void ch_csv_quote_bytes(smart_str *buffer, const char *data, size_
 	}
 }
 
+/* By default ClickHouse trims spaces and tabs around an unquoted CSV field and
+ * takes an empty one as the column default, so quote such text. */
+static zend_always_inline bool ch_csv_trimmed(const char *data, size_t length)
+{
+	return !length || data[0] == ' ' || data[0] == '\t'
+		|| data[length - 1] == ' ' || data[length - 1] == '\t';
+}
+
 static void ch_csv_escape(smart_str *buffer, const char *data, size_t length)
 {
+	bool quote = ch_csv_trimmed(data, length);
 	/* Long text fields commonly contain a comma or newline but few
 	 * literal quotes. Copy whole runs instead of appending each byte. */
 	if (length >= 64) {
 		const char *end = data + length;
 		const char *q = memchr(data, '"', length);
-		if (!q && !memchr(data, ',', length) && !memchr(data, '\n', length)
+		if (!quote && !q && !memchr(data, ',', length) && !memchr(data, '\n', length)
 			&& !memchr(data, '\r', length)) {
 			smart_str_appendl(buffer, data, length);
 			return;
@@ -976,9 +985,9 @@ static void ch_csv_escape(smart_str *buffer, const char *data, size_t length)
 		smart_str_appendc(buffer, '"');
 		return;
 	}
-	bool quote = length == 2 && data[0] == '\\' && data[1] == 'N';
-	for (size_t i = 0; i < length; ++i) {
-		if (data[i] == '"' || data[i] == ',' || data[i] == '\n' || data[i] == '\r') { quote = true; break; }
+	quote = quote || (length == 2 && data[0] == '\\' && data[1] == 'N');
+	for (size_t i = 0; !quote && i < length; ++i) {
+		if (data[i] == '"' || data[i] == ',' || data[i] == '\n' || data[i] == '\r') quote = true;
 	}
 	if (!quote) { smart_str_appendl(buffer, data, length); return; }
 	smart_str_appendc(buffer, '"');

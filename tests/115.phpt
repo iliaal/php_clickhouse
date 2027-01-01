@@ -50,7 +50,7 @@ $c->execute("DROP TABLE test.csv_null_roundtrip");
 rows=3
 1,\N<CR><LF>
 2,"\N"<CR><LF>
-3,<CR><LF>
+3,""<CR><LF>
 roundtrip rows=3
 row 1: NULL null=1
 row 2: \N null=0
