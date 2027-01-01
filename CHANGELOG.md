@@ -42,6 +42,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `selectToStream()` scans TSV and TSVWithNames cells and headings of at
+  least 64 bytes for escaped bytes in fixed 256-byte windows (including the
+  TabSeparated aliases), falling back to the original byte loop for short or
+  dense escape runs. Exporting 8,192 generated shipment rows with ID, address,
+  notes and amount 32 times used 38.5% less client CPU; the ID/notes/amount
+  projection used 27.1% less (median paired reductions, seven alternating
+  process pairs, PHP 8.4.28, ClickHouse 26.6.2.81, compression off, AMD EPYC
+  9V74 Linux x86-64). Short and numeric controls had noisy timings; exported
+  bytes are unchanged. Doubling cell sizes containing repeated escaped lines
+  retains linear scan work, including when other escape bytes are absent.
+
 - Formatted `Time` and `Time64` reads with fewer than 1,000 whole hours
   write the hour, minute and second digits directly. Selecting three formatted
   time columns from 16,384 synthetic shipment rows 72 times used 951.180 ->
