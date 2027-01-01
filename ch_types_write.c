@@ -229,7 +229,7 @@ zval *ch_extract_row_cell(zval *row, size_t column_index, zend_string *const *co
 	cell = zend_hash_index_find(Z_ARRVAL_P(row), column_index);
 	if (!cell && column_names && column_index < columns_count) {
 		zend_string *name = column_names[column_index];
-		cell = zend_hash_str_find_ind(Z_ARRVAL_P(row), ZSTR_VAL(name), ZSTR_LEN(name));
+		cell = zend_hash_find_ind(Z_ARRVAL_P(row), name);
 	}
 	if (!cell) {
 		ch_write_error("The number of parameters inserted per line is inconsistent");
@@ -1366,14 +1366,17 @@ static int ch_build_row_cells(ch_owned_column **out, const chc_type *type, HashT
 	return SUCCESS;
 }
 
-/* A cell of a packed array, from its first cell. */
-static zend_always_inline zval *ch_tuple_cell(zval *first, size_t field)
-{
+/* Bytes from one cell of a packed array to the next. */
 #if PHP_VERSION_ID >= 80200
-	return first + field;
+# define CH_PACKED_STRIDE sizeof(zval)
 #else
-	return &((Bucket *)first + field)->val;
+# define CH_PACKED_STRIDE sizeof(Bucket)
 #endif
+
+/* A cell of an array without holes, from its first cell. */
+static zend_always_inline zval *ch_tuple_cell(zval *first, size_t field, size_t stride)
+{
+	return (zval *)((char *)first + field * stride);
 }
 
 /* Lists the first cell of the tuples that rows hold: the rows themselves, or
@@ -1395,12 +1398,12 @@ static zval **ch_list_tuples(HashTable *rows, uint64_t *ends, size_t arity, size
 	tuples = safe_emalloc((size_t)total, sizeof(*tuples), 1);
 #define CH_LIST_TUPLE(value) do { \
 	HashTable *_tuple = Z_TYPE_P(value) == IS_ARRAY ? Z_ARRVAL_P(value) : NULL; \
-	if (!_tuple || !(HT_FLAGS(_tuple) & HASH_FLAG_PACKED) || zend_hash_num_elements(_tuple) != arity) goto copy; \
+	if (!_tuple || !(HT_FLAGS(_tuple) & HASH_FLAG_PACKED) || _tuple->nNumUsed != arity || zend_hash_num_elements(_tuple) != arity) goto copy; \
+	zval *first = zend_hash_index_find(_tuple, 0); \
 	for (size_t field = 0; field < arity; ++field) { \
-		zval *cell = zend_hash_index_find(_tuple, field); \
-		if (!cell || Z_ISREF_P(cell)) goto copy; \
+		if (Z_ISREF_P(ch_tuple_cell(first, field, CH_PACKED_STRIDE))) goto copy; \
 	} \
-	tuples[next++] = zend_hash_index_find(_tuple, 0); \
+	tuples[next++] = first; \
 } while (0)
 	ZEND_HASH_FOREACH_VAL(rows, row) {
 		if (!ends) { CH_LIST_TUPLE(row); continue; }
@@ -1417,26 +1420,25 @@ copy:
 }
 
 /* Each field is a pass over all tuples, which rarely fit the CPU cache. */
-static zend_always_inline zval *ch_next_tuple_cell(zval *const *tuples, size_t cell, size_t cells, size_t field)
+static zend_always_inline zval *ch_next_tuple_cell(zval *const *tuples, size_t cell, size_t cells, size_t field, size_t stride)
 {
 #if defined(__GNUC__) || defined(__clang__)
-	if (cell + 16 < cells) __builtin_prefetch(ch_tuple_cell(tuples[cell + 16], field));
+	if (cell + 16 < cells) __builtin_prefetch(ch_tuple_cell(tuples[cell + 16], field, stride));
 #endif
-	return ch_tuple_cell(tuples[cell], field);
+	return ch_tuple_cell(tuples[cell], field, stride);
 }
 
-static int ch_build_tuple_cells(ch_owned_column **out, const chc_type *type, zval *const *tuples, size_t cells, size_t field, bool allow_null)
+static int ch_fill_tuple_cells(ch_owned_column *column, const chc_type *type, zval *const *tuples, size_t field, size_t stride, bool allow_null)
 {
-	ch_owned_column *column = ch_new_column(out, cells);
 	chc_kind kind = chc_type_kind(type);
-	size_t width = chc_type_elem_size(type), cell;
+	size_t width = chc_type_elem_size(type), cells = column->column.n_rows, cell;
 	column->type = type;
-#define CH_TUPLE_CELL ch_next_tuple_cell(tuples, cell, cells, field)
+#define CH_TUPLE_CELL ch_next_tuple_cell(tuples, cell, cells, field, stride)
 	if (kind == CHC_NULLABLE) {
 		ch_allocate_children(column, 1);
 		column->nulls = safe_emalloc(cells, 1, 1);
 		for (cell = 0; cell < cells; ++cell) column->nulls[cell] = Z_TYPE_P(CH_TUPLE_CELL) == IS_NULL;
-		CH_WRITE_TRY(ch_build_tuple_cells(&column->children[0], chc_type_child(type, 0), tuples, cells, field, true));
+		CH_WRITE_TRY(ch_fill_tuple_cells(ch_new_column(&column->children[0], cells), chc_type_child(type, 0), tuples, field, stride, true));
 		ch_finish_nullable(column);
 	} else if (kind == CHC_LOW_CARDINALITY) {
 		ch_low_cardinality state;
@@ -1464,10 +1466,10 @@ static int ch_build_tuple_fields(ch_owned_column *column, const chc_type *type, 
 	for (size_t field = 0; field < column->child_count; ++field) {
 		const chc_type *child = chc_type_child(type, field);
 		if (ch_array_in_place(child, depth)) {
-			CH_WRITE_TRY(ch_build_tuple_cells(&column->children[field], child, tuples, cells, field, allow_null));
+			CH_WRITE_TRY(ch_fill_tuple_cells(ch_new_column(&column->children[field], cells), child, tuples, field, CH_PACKED_STRIDE, allow_null));
 		} else {
 			array_init_size(&column->temporary, (uint32_t)cells);
-			for (size_t cell = 0; cell < cells; ++cell) ch_append_copy(&column->temporary, ch_next_tuple_cell(tuples, cell, cells, field));
+			for (size_t cell = 0; cell < cells; ++cell) ch_append_copy(&column->temporary, ch_next_tuple_cell(tuples, cell, cells, field, CH_PACKED_STRIDE));
 			CH_WRITE_TRY(ch_build_column_inner(&column->children[field], child, Z_ARRVAL(column->temporary), depth + 1, allow_null, groups));
 			zval_ptr_dtor(&column->temporary);
 			ZVAL_UNDEF(&column->temporary);
@@ -1992,8 +1994,8 @@ static void ch_normalized_type_name(smart_str *name, const chc_type *type)
 	smart_str_appendc(name, ')');
 }
 
-int ch_build_column(ch_owned_column **out, const chc_type *type,
-	HashTable *values, unsigned depth, bool allow_null)
+/* A column of the normalized type, which it owns, with no cells yet. */
+static int ch_start_column(ch_owned_column **out, const chc_type *type, size_t rows)
 {
 	ch_owned_column *column;
 	smart_str name = {0};
@@ -2001,18 +2003,86 @@ int ch_build_column(ch_owned_column **out, const chc_type *type,
 	int status;
 	*out = NULL;
 	if (EG(exception)) return FAILURE;
-	if (depth >= CH_CONVERT_DEPTH) return ch_write_error("ClickHouse column nested-type depth exceeds limit");
 	if (!ch_insert_type_supported(type)) {
 		size_t length = 0;
 		const char *original = type ? chc_type_name(type, &length) : "";
 		if (EG(exception)) return CH_TYPE_LOCAL_ERROR;
 		return ch_write_error("insertColumn: unsupported type code: %.*s", (int)length, original);
 	}
-	column = ch_new_column(out, zend_hash_num_elements(values));
+	column = ch_new_column(out, rows);
 	ch_normalized_type_name(&name, type);
 	smart_str_0(&name);
 	status = chc_type_parse(ZSTR_VAL(name.s), ZSTR_LEN(name.s), &ch_php_allocator, &column->owned_type, &error);
 	smart_str_free(&name);
-	if (status != CHC_OK) return ch_write_error("%s", error.msg);
-	return ch_fill_column(column, column->owned_type, values, depth, allow_null, NULL);
+	return status == CHC_OK ? SUCCESS : ch_write_error("%s", error.msg);
+}
+
+int ch_build_column(ch_owned_column **out, const chc_type *type, HashTable *values)
+{
+	CH_WRITE_TRY(ch_start_column(out, type, zend_hash_num_elements(values)));
+	return ch_fill_column(*out, (*out)->owned_type, values, 0, false, NULL);
+}
+
+/* Finds the cell of each column in rows that all have the first row's string
+ * keys, in its order. A name given twice leaves room for a key that names no
+ * column. Rows with an integer key are left to ch_extract_row_cell(), where it
+ * can be a column's position, which goes before the column's name. */
+static bool ch_list_named_rows(ch_row_list *list, HashTable *rows, zend_string *const *names, size_t count)
+{
+	const Bucket *first = NULL;
+	zval *row;
+	size_t next = 0;
+	list->cells = safe_emalloc(zend_hash_num_elements(rows), sizeof(*list->cells), 1);
+	list->fields = safe_emalloc(count, sizeof(*list->fields), 0);
+	list->stride = sizeof(Bucket);
+	ZEND_HASH_FOREACH_VAL(rows, row) {
+		HashTable *table = Z_ARRVAL_P(row);
+		if ((HT_FLAGS(table) & HASH_FLAG_PACKED) || table == &EG(symbol_table)) goto other;
+		if (table->nNumUsed != count || zend_hash_num_elements(table) != count) goto other;
+		if (!first) {
+			first = table->arData;
+			for (size_t i = 0; i < count; ++i) {
+				zval *cell = zend_hash_find(table, names[i]);
+				if (!cell || !first[i].key) goto other;
+				list->fields[i] = (size_t)((Bucket *)cell - first);
+			}
+		}
+		for (size_t i = 0; i < count; ++i) {
+			const Bucket *cell = table->arData + i;
+			if (Z_ISREF(cell->val)) goto other;
+			if (cell->key != first[i].key && (!cell->key || !zend_string_equal_content(cell->key, first[i].key))) goto other;
+		}
+		list->cells[next++] = &table->arData->val;
+	} ZEND_HASH_FOREACH_END();
+	return true;
+other:
+	ch_row_list_free(list);
+	return false;
+}
+
+bool ch_list_rows(ch_row_list *list, HashTable *rows, zend_string *const *names, size_t count)
+{
+	size_t cells;
+	memset(list, 0, sizeof(*list));
+	list->cells = ch_list_tuples(rows, NULL, count, &cells);
+	list->stride = CH_PACKED_STRIDE;
+	return list->cells || (names && ch_list_named_rows(list, rows, names, count));
+}
+
+void ch_row_list_free(ch_row_list *list)
+{
+	if (list->cells) efree(list->cells);
+	if (list->fields) efree(list->fields);
+	memset(list, 0, sizeof(*list));
+}
+
+bool ch_listed_type(const chc_type *type)
+{
+	return ch_array_in_place(type, 0);
+}
+
+int ch_build_listed_column(ch_owned_column **out, const chc_type *type, const ch_row_list *list, size_t rows, size_t index)
+{
+	CH_WRITE_TRY(ch_start_column(out, type, rows));
+	return ch_fill_tuple_cells(*out, (*out)->owned_type, list->cells, list->fields ? list->fields[index] : index, list->stride, false);
 }
