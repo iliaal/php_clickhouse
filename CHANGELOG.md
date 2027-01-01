@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `insertFromStream()` stops buffering cells when PHP queues a memory-limit
+  error, rather than continuing to allocate until the worker terminates
+  without running shutdown functions.
 - Row and nested tuple conversion stop before starting another cell when PHP
   has queued a memory-limit error. Wide rows and tuples no longer keep
   allocating until the hard limit terminates the worker without shutdown.

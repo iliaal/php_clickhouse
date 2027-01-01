@@ -797,4 +797,5 @@ jobs:
             tests/285_select_memory_limit_fatal_client_usable.phpt \
             tests/286_map_memory_limit_fatal_client_usable.phpt \
             tests/287_memory_limit_fatal_any_allocation.phpt \
-            tests/288_memory_limit_fatal_fiber_interleaved.phpt
+            tests/288_memory_limit_fatal_fiber_interleaved.phpt \
+            tests/378_stream_insert_deferred_oom.phpt
