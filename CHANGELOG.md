@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Row and nested tuple conversion stop before starting another cell when PHP
+  has queued a memory-limit error. Wide rows and tuples no longer keep
+  allocating until the hard limit terminates the worker without shutdown.
+
 - `selectToStream()` writes floats with the fewest digits that read back the
   same. It kept 14 by default, so `12345678901234.56` was exported as
   `12345678901235`. `0.1 + 0.2` is now `0.30000000000000004`, not `0.3`, and

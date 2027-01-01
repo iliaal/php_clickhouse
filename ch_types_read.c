@@ -619,7 +619,8 @@ static int ch_read_array_range(const chc_column *column, size_t row, size_t *beg
 static zend_always_inline int ch_read_plan_cell(zval *out, const ch_read_plan *plan, size_t row)
 {
 	ZVAL_UNDEF(out);
-	if (EG(exception)) return FAILURE;
+	/* Do not start another cell after a deferred memory_limit error. */
+	if (EG(exception) || ch_zend_oom()) return FAILURE;
 	if (plan->null_map && plan->null_map[row]) { ZVAL_NULL(out); return SUCCESS; }
 	if (plan->kind == CHC_STRING) {
 		const char *bytes;
@@ -916,7 +917,8 @@ static int ch_read_value_context(zval *out, const chc_type *type, const chc_colu
 	size_t row, zend_long flags, unsigned depth, bool sliced, ch_read_cache *cache)
 {
 	ZVAL_UNDEF(out);
-	if (EG(exception)) return FAILURE;
+	/* Do not start another cell after a deferred memory_limit error. */
+	if (EG(exception) || ch_zend_oom()) return FAILURE;
 	int result = ch_read_dispatch(out, type, column, row, flags, depth, sliced, cache);
 	if (result == FAILURE && !Z_ISUNDEF_P(out)) {
 		zval_ptr_dtor(out);
