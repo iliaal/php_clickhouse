@@ -1139,30 +1139,39 @@ static int ch_stream_cell_limit(ch_stream_parser *parser, size_t capacity, size_
 	return SUCCESS;
 }
 
-static int ch_stream_append(ch_stream_parser *parser, char value)
+static int ch_stream_append(ch_stream_parser *parser, const char *data, size_t length)
 {
-	if (parser->length == SIZE_MAX) return ch_insert_error("insertFromStream: cell exceeds the available PHP memory_limit");
-	if (parser->length == parser->capacity) {
-		size_t required = parser->length + 1;
-		size_t capacity = parser->capacity > SIZE_MAX / 2 ? required : parser->capacity * 2;
-		if (capacity < required) capacity = required;
-		if (ch_stream_cell_limit(parser, capacity, required) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+	if (length > SIZE_MAX - parser->length) return ch_insert_error("insertFromStream: cell exceeds the available PHP memory_limit");
+	if (length > parser->capacity - parser->length) {
+		size_t required = parser->length + length;
+		size_t capacity = parser->capacity;
+		while (capacity < required) capacity = capacity > SIZE_MAX / 2 ? required : capacity * 2;
+		/* A cell that needs this capacity is more than half of it. */
+		if (ch_stream_cell_limit(parser, capacity, capacity / 2 + 1) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
 		parser->cell = erealloc(parser->cell, capacity);
 		parser->capacity = capacity;
 	}
+	memcpy(parser->cell + parser->length, data, length);
+	parser->length += length;
+	return SUCCESS;
+}
+
+static zend_always_inline int ch_stream_put(ch_stream_parser *parser, char value)
+{
+	if (parser->length == parser->capacity) return ch_stream_append(parser, &value, 1);
 	parser->cell[parser->length++] = value;
 	return SUCCESS;
 }
 
-static int ch_stream_cell(ch_stream_parser *parser)
+static int ch_stream_cell(ch_stream_parser *parser, const char *data, size_t length)
 {
 	zval value;
-	if (parser->null_cell || (ch_stream_csv(parser->format) && !parser->quoted && parser->length == 2 &&
-		parser->cell[0] == '\\' && parser->cell[1] == 'N')) {
+	if (parser->null_cell || (ch_stream_csv(parser->format) && !parser->quoted && length == 2 &&
+		data[0] == '\\' && data[1] == 'N')) {
 		ZVAL_NULL(&value);
 	} else {
-		if (ch_stream_cell_limit(parser, parser->capacity, parser->length) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
-		ZVAL_STRINGL(&value, parser->cell, parser->length);
+		if (ch_stream_cell_limit(parser, parser->capacity, length) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+		ZVAL_STRINGL(&value, data, length);
 	}
 	add_next_index_zval(&parser->row, &value);
 	parser->length = 0;
@@ -1186,14 +1195,29 @@ static int ch_stream_escape(ch_stream_parser *parser, char value)
 		case 'a': decoded = '\a'; break;
 		case 'v': decoded = '\v'; break;
 		case 'N':
-			if (ch_stream_append(parser, '\\') != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+			if (ch_stream_put(parser, '\\') != SUCCESS) return CH_TYPE_LOCAL_ERROR;
 			if (parser->length != 1) return 0;
-			if (ch_stream_append(parser, 'N') != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+			if (ch_stream_put(parser, 'N') != SUCCESS) return CH_TYPE_LOCAL_ERROR;
 			parser->null_cell = true;
 			return 1;
 		default: decoded = value; break;
 	}
-	return ch_stream_append(parser, decoded) == SUCCESS ? 1 : CH_TYPE_LOCAL_ERROR;
+	return ch_stream_put(parser, decoded) == SUCCESS ? 1 : CH_TYPE_LOCAL_ERROR;
+}
+
+/* Longer cells go through parser->cell, whose growth checks memory_limit. */
+#define CH_STREAM_DIRECT_MAX (32 * 1024)
+
+/* Count the bytes before the next separator, newline or TSV backslash. */
+static zend_always_inline size_t ch_stream_plain(const char *data, size_t length, bool csv)
+{
+	size_t i = 0;
+	if (csv) {
+		while (i < length && data[i] != ',' && data[i] != '\n' && data[i] != '\r') ++i;
+	} else {
+		while (i < length && data[i] != '\t' && data[i] != '\n' && data[i] != '\r' && data[i] != '\\') ++i;
+	}
+	return i;
 }
 
 static int ch_stream_feed(ch_stream_parser *parser, const char *data, size_t length)
@@ -1212,13 +1236,17 @@ static int ch_stream_feed(ch_stream_parser *parser, const char *data, size_t len
 			if (consumed) continue;
 		}
 		if (csv && parser->state == CH_IN_QUOTED) {
-			if (c == '"') parser->state = CH_QUOTE_PENDING;
-			else if (ch_stream_append(parser, c) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+			const char *quote = memchr(data + i, '"', length - i);
+			size_t run = quote ? (size_t)(quote - (data + i)) : length - i;
+			if (ch_stream_append(parser, data + i, run) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+			if (!quote) break;
+			i += run;
+			parser->state = CH_QUOTE_PENDING;
 			continue;
 		}
 		if (csv && parser->state == CH_QUOTE_PENDING) {
 			if (c == '"') {
-				if (ch_stream_append(parser, '"') != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+				if (ch_stream_put(parser, '"') != SUCCESS) return CH_TYPE_LOCAL_ERROR;
 				parser->state = CH_IN_QUOTED;
 				continue;
 			}
@@ -1226,7 +1254,7 @@ static int ch_stream_feed(ch_stream_parser *parser, const char *data, size_t len
 			parser->state = CH_IN_CELL;
 		}
 		if (c == separator) {
-			if (ch_stream_cell(parser) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+			if (ch_stream_cell(parser, parser->cell, parser->length) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
 			parser->state = CH_CELL_START;
 			continue;
 		}
@@ -1239,7 +1267,7 @@ static int ch_stream_feed(ch_stream_parser *parser, const char *data, size_t len
 			/* A header line is never blank; only a data row can be. */
 			if (parser->state == CH_CELL_START && zend_hash_num_elements(Z_ARRVAL(parser->row)) == 0 && parser->length == 0
 				&& (!parser->keep_blank_lines || (ch_stream_header(parser->format) && !parser->header_seen))) continue;
-			if (ch_stream_cell(parser) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+			if (ch_stream_cell(parser, parser->cell, parser->length) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
 			int status = ch_stream_row(parser);
 			if (status != SUCCESS) return status;
 			parser->state = CH_CELL_START;
@@ -1249,6 +1277,14 @@ static int ch_stream_feed(ch_stream_parser *parser, const char *data, size_t len
 		if (parser->null_cell) return ch_insert_error("insertFromStream: TSV `\\N` is the whole-cell NULL marker and cannot be followed by other data");
 		if (parser->state == CH_CELL_START) {
 			if (csv && c == '"') {
+				const char *open = data + i + 1;
+				const char *quote = memchr(open, '"', length - i - 1);
+				if (quote && quote - open <= CH_STREAM_DIRECT_MAX && quote + 1 < data + length && quote[1] == separator) {
+					parser->quoted = true;
+					if (ch_stream_cell(parser, open, (size_t)(quote - open)) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+					i = (size_t)(quote + 1 - data);
+					continue;
+				}
 				parser->state = CH_IN_QUOTED;
 				parser->quoted = true;
 				continue;
@@ -1266,7 +1302,16 @@ static int ch_stream_feed(ch_stream_parser *parser, const char *data, size_t len
 			if (consumed) ++i;
 			continue;
 		}
-		if (ch_stream_append(parser, c) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+		size_t run = ch_stream_plain(data + i, length - i, csv);
+		/* A whole cell that a separator ends needs no copy to parser->cell. */
+		if (!parser->length && run <= CH_STREAM_DIRECT_MAX && i + run < length && data[i + run] == separator) {
+			if (ch_stream_cell(parser, data + i, run) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+			parser->state = CH_CELL_START;
+			i += run;
+			continue;
+		}
+		if ((run == 1 ? ch_stream_put(parser, c) : ch_stream_append(parser, data + i, run)) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+		i += run - 1;
 	}
 	return SUCCESS;
 }
@@ -1274,14 +1319,14 @@ static int ch_stream_feed(ch_stream_parser *parser, const char *data, size_t len
 static int ch_stream_finish(ch_stream_parser *parser)
 {
 	if (parser->pending_backslash) {
-		if (ch_stream_append(parser, '\\') != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+		if (ch_stream_put(parser, '\\') != SUCCESS) return CH_TYPE_LOCAL_ERROR;
 		parser->pending_backslash = false;
 		if (parser->state == CH_CELL_START) parser->state = CH_IN_CELL;
 	}
 	if (parser->state == CH_QUOTE_PENDING) parser->state = CH_IN_CELL;
 	if (parser->state == CH_IN_QUOTED) return ch_insert_error("insertFromStream: unterminated quoted CSV cell at EOF");
 	if (parser->length || zend_hash_num_elements(Z_ARRVAL(parser->row)) || parser->quoted) {
-		if (ch_stream_cell(parser) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
+		if (ch_stream_cell(parser, parser->cell, parser->length) != SUCCESS) return CH_TYPE_LOCAL_ERROR;
 		return ch_stream_row(parser);
 	}
 	return SUCCESS;
