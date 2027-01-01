@@ -46,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- `insertFromStream()` copies CSV and TSV text in runs, not byte by byte. 100,000 rows of six short columns: CSV 74.6 -> 55.7 ms,
+  TSV 70.1 -> 61.0 ms; 20,000 rows with about 400 bytes of text: CSV 47.8 -> 38.4 ms, TSV 46.7 -> 30.1 ms; last cells of 64 to
+  256 KiB: 53 to 55% faster. TSV with an escape after every two letters is slower, 56.2 -> 58.4 ms (+4%). Median of 15 alternating
+  fresh process pairs (9 for the large cells), into a `Null` table so storage is excluded, PHP 8.3.6, ClickHouse 26.6.2.81,
+  compression off, Intel Xeon Processor @ 2.10GHz.
 - `selectToStream()` scans TSV and TSVWithNames cells and headings of at
   least 64 bytes for escaped bytes in fixed 256-byte windows (including the
   TabSeparated aliases), falling back to the original byte loop for short or
