@@ -43,4 +43,4 @@ rows: 6
 4,"embedded<LF>
 newline"<CR><LF>
 5,"carriage<CR>return"<CR><LF>
-6,<CR><LF>
+6,""<CR><LF>

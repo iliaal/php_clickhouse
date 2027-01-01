@@ -10,7 +10,7 @@ require __DIR__ . '/_clickhouse.inc';
 $c = new ClickHouse(clickhouse_test_config());
 $escape = static function ($value) {
     if ($value === null) return '\N';
-    if ($value === '\N' || strpbrk($value, "\",\r\n") !== false) {
+    if ($value === '\N' || strpbrk($value, "\",\r\n") !== false || $value !== trim($value, " \t") || $value === '') {
         return '"' . str_replace('"', '""', $value) . '"';
     }
     return $value;
