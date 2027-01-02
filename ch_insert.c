@@ -1044,6 +1044,25 @@ static bool ch_stream_empty_is_value(const chc_type *type)
 	return false;
 }
 
+/* Buffered cells are exclusively strings or NULL, with no user callbacks. */
+static void ch_stream_input_clear(ch_stream_parser *parser)
+{
+	ch_stream_batch *batch = parser->batch;
+	if (parser->cell) {
+		efree(parser->cell);
+		parser->cell = NULL;
+	}
+	if (Z_TYPE(parser->row) != IS_UNDEF) {
+		zval_ptr_dtor(&parser->row);
+		ZVAL_UNDEF(&parser->row);
+	}
+	if (batch->columns) {
+		for (size_t i = 0; i < batch->count; ++i) zval_ptr_dtor(&batch->columns[i]);
+		efree(batch->columns);
+		batch->columns = NULL;
+	}
+}
+
 static int ch_stream_flush(ch_stream_batch *batch)
 {
 	ch_insert_block block = {0};
@@ -1112,6 +1131,7 @@ static int ch_stream_row(ch_stream_parser *parser)
 			}
 			add_next_index_zval(&batch->columns[i], cell);
 			ZVAL_UNDEF(cell);
+			if (ch_zend_oom()) return FAILURE;
 		}
 		if (batch->total == ZEND_LONG_MAX) return ch_insert_error("insertFromStream: inserted row count exceeds PHP integer range");
 		++batch->pending;
@@ -1174,6 +1194,7 @@ static int ch_stream_cell(ch_stream_parser *parser, const char *data, size_t len
 		ZVAL_STRINGL(&value, data, length);
 	}
 	add_next_index_zval(&parser->row, &value);
+	if (ch_zend_oom()) return FAILURE;
 	parser->length = 0;
 	parser->quoted = false;
 	parser->null_cell = false;
@@ -1442,16 +1463,13 @@ CH_METHOD(insertFromStream)
 	result = SUCCESS;
 	goto cleanup;
 recover:
+	/* Release buffered input before recovery allocates again on a deferred OOM. */
+	if (ch_zend_oom()) ch_stream_input_clear(&parser);
 	(void)ch_insert_recover(obj, !batch.sent);
 cleanup:
 	if (result == SUCCESS) ch_record_query_success(obj, sql, query.query_id, false);
 	else ch_record_query_error(obj, sql, query_id, false);
-	if (parser.cell) efree(parser.cell);
-	if (Z_TYPE(parser.row) != IS_UNDEF) zval_ptr_dtor(&parser.row);
-	if (batch.columns) {
-		for (size_t i = 0; i < batch.count; ++i) zval_ptr_dtor(&batch.columns[i]);
-		efree(batch.columns);
-	}
+	ch_stream_input_clear(&parser);
 	ch_names_free(batch.names, batch.count);
 	if (sql) zend_string_release(sql);
 	zval_ptr_dtor(&stream_hold);
