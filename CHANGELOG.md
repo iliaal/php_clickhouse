@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Unsupported Map value type" when the maps of a batch or of one nested array
   are all empty. A batch that holds no map at all, only empty `Array(Map)`
   values, is still refused.
+- PHP arrays bind to `Array` parameters with spaces in the type.
+  `{ids: Array(UInt32)}` threw "PHP array value requires an Array(...) typed
+  parameter".
+- PHP arrays bind to `Array` parameters of `BFloat16` and of SQL number names
+  such as `BIGINT`, `INTEGER` and `NUMERIC(10, 2)`. Their elements were sent
+  quoted, which the server refuses.
 
 ### Performance
 
