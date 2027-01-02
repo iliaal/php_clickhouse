@@ -25,6 +25,9 @@ foreach (["Float32", "REAL", "Real", "SINGLE", "single", "Nullable(Real)", "Null
 foreach (["Array(REAL)", "Array(Array(Single))"] as $type) {
     echo $type, ": ", sent($type, $type === "Array(REAL)" ? [0.1] : [[0.1]]), "\n";
 }
+foreach (["\tREAL", "REAL\n"] as $type) {
+    echo json_encode($type), ": ", sent($type, 0.1), "\n";
+}
 /* Neither name is a float type here. */
 foreach (["DateTime64(3, 'America/Montreal')", "Decimal(10,2)"] as $type) {
     echo $type, ": ", sent($type, 0.1), "\n";
@@ -40,5 +43,7 @@ Nullable(Real): 17 digits
 Nullable( SINGLE ): 17 digits
 Array(REAL): 17 digits
 Array(Array(Single)): 17 digits
+"\tREAL": 17 digits
+"REAL\n": 17 digits
 DateTime64(3, 'America/Montreal'): shortest
 Decimal(10,2): shortest

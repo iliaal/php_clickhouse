@@ -341,44 +341,63 @@ int ch_format_scalar(zend_string **out, zval *value)
 	return ch_format_scalar_qid(out, value, CH_FLOAT_DIGITS, NULL, NULL);
 }
 
-static bool ch_unwrap(const char **type, size_t *length, const char *prefix, size_t prefix_length)
+static bool ch_type_space(char c)
 {
-	if (*length > prefix_length + 1 && !memcmp(*type, prefix, prefix_length) && (*type)[*length - 1] == ')') {
-		*type += prefix_length;
-		*length -= prefix_length + 1;
-		return true;
-	}
-	return false;
+	return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+static void ch_type_trim(const char **type, size_t *length)
+{
+	while (*length && ch_type_space(**type)) { ++*type; --*length; }
+	while (*length && ch_type_space((*type)[*length - 1])) --*length;
+}
+
+static bool ch_unwrap(const char **type, size_t *length, const char *name)
+{
+	const char *inner = *type;
+	size_t left = *length, name_length = strlen(name);
+	ch_type_trim(&inner, &left);
+	if (left < name_length || memcmp(inner, name, name_length)) return false;
+	inner += name_length;
+	left -= name_length;
+	ch_type_trim(&inner, &left);
+	if (left < 3 || inner[0] != '(' || inner[left - 1] != ')') return false;
+	*type = inner + 1;
+	*length = left - 2;
+	return true;
 }
 
 static bool ch_array_inner(const char **type, size_t *length)
 {
-	while (ch_unwrap(type, length, "LowCardinality(", 15) || ch_unwrap(type, length, "Nullable(", 9)) {}
-	return ch_unwrap(type, length, "Array(", 6);
+	while (ch_unwrap(type, length, "LowCardinality") || ch_unwrap(type, length, "Nullable")) {}
+	return ch_unwrap(type, length, "Array");
 }
-
-/* Float32 and Float64 and the other names the server takes for them. */
-static const char *ch_float_names[] = {"float", "double", "real", "single"};
 
 static bool ch_type_quotes(const char *type, size_t length)
 {
-	static const char *bare[] = {"Int", "UInt", "Decimal", "Bool"};
-	while (ch_unwrap(&type, &length, "Nullable(", 9) || ch_unwrap(&type, &length, "LowCardinality(", 15)) {}
-	for (size_t i = 0; i < sizeof(bare) / sizeof(bare[0]); ++i) {
-		size_t n = strlen(bare[i]);
-		if (length >= n && !memcmp(type, bare[i], n)) return false;
+	/* SQL names such as BIGINT and DOUBLE PRECISION are case-insensitive. */
+	static const char *prefixes[] = {"int", "uint", "decimal", "float", "double", "real", "single"};
+	static const char *words[] = {"bfloat16", "bigint", "bit", "byte", "dec", "fixed", "mediumint",
+		"numeric", "set", "signed", "smallint", "tinyint", "unsigned", "year"};
+	size_t word = 0;
+	while (ch_unwrap(&type, &length, "Nullable") || ch_unwrap(&type, &length, "LowCardinality")) {}
+	ch_type_trim(&type, &length);
+	if (length >= 4 && !memcmp(type, "Bool", 4)) return false;
+	for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+		size_t n = strlen(prefixes[i]);
+		if (length >= n && ch_find_ascii_ci(type, n, prefixes[i], n)) return false;
 	}
-	for (size_t i = 0; i < sizeof(ch_float_names) / sizeof(ch_float_names[0]); ++i) {
-		size_t n = strlen(ch_float_names[i]);
-		if (length >= n && ch_find_ascii_ci(type, n, ch_float_names[i], n)) return false;
+	while (word < length && type[word] != '(' && !ch_type_space(type[word])) ++word;
+	for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+		if (strlen(words[i]) == word && ch_find_ascii_ci(type, word, words[i], word)) return false;
 	}
 	return true;
 }
 
 static bool ch_type_null(const char *type, size_t length)
 {
-	while (ch_unwrap(&type, &length, "LowCardinality(", 15)) {}
-	return ch_unwrap(&type, &length, "Nullable(", 9);
+	while (ch_unwrap(&type, &length, "LowCardinality")) {}
+	return ch_unwrap(&type, &length, "Nullable");
 }
 
 /* Whether the declared type names `name` as a type. A plain substring search
@@ -391,8 +410,8 @@ static bool ch_type_names(const char *type, size_t length, const char *name, siz
 		const char *after = at + name_length;
 		char before = at == type ? '(' : at[-1];
 
-		while (after < end && *after == ' ') after++;
-		if ((before == '(' || before == ',' || before == ' ')
+		while (after < end && ch_type_space(*after)) after++;
+		if ((before == '(' || before == ',' || ch_type_space(before))
 				&& (after == end || *after == ')' || *after == ',')) {
 			return true;
 		}
